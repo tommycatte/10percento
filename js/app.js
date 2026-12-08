@@ -52,19 +52,21 @@ const pendingTx = () => live(S.transactions).filter(t => t.status === 'pending')
 
 function catsFor(type) {
   const incomeWanted = type === 'entrata';
-  const all = live(S.categories).filter(c => !c.archived);
-  const order = c => { const v = M.voceOf(S, c.id); return (v?.order ?? 0) * 100 + (c.parentId ? (c.order ?? 0) + 1 : 0); };
-  return all.filter(c => SECTIONS[(M.voceOf(S, c.id) || c).section].income === incomeWanted).sort((a, b) => order(a) - order(b));
+  return M.pickable(S).filter(c => SECTIONS[(M.voceOf(S, c.id) || c).section].income === incomeWanted)
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 }
 function catOptions(type, selected) {
-  const groups = { EO: [], ES: [], UO: [], US: [] };
-  const all = live(S.categories).filter(c => !c.archived || c.id === selected);
-  for (const c of all) { const v = M.voceOf(S, c.id) || c; groups[v.section].push(c); }
-  const incomeFirst = type === 'entrata';
-  const secs = incomeFirst ? ['EO', 'ES', 'UO', 'US'] : ['UO', 'US', 'EO', 'ES'];
-  return `<option value="">— scegli la categoria —</option>` + secs.map(s => `<optgroup label="${SECTIONS[s].label}">${groups[s]
-    .sort((a, b) => ((M.voceOf(S, a.id)?.order ?? 0) - (M.voceOf(S, b.id)?.order ?? 0)) || ((a.parentId ? 1 : 0) - (b.parentId ? 1 : 0)))
-    .map(c => `<option value="${c.id}" ${c.id === selected ? 'selected' : ''}>${c.parentId ? '  · ' : ''}${esc(c.icon || '')} ${esc(c.name)}</option>`).join('')}</optgroup>`).join('');
+  const list = M.pickable(S);
+  const sel = cat(selected);
+  if (sel && !list.includes(sel)) list.push(sel);
+  const incomeWanted = type === 'entrata';
+  const inc = c => SECTIONS[(M.voceOf(S, c.id) || c).section].income;
+  const opt = c => `<option value="${c.id}" ${c.id === selected ? 'selected' : ''}>${esc(c.icon || '')} ${esc(c.name)}</option>`;
+  const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
+  const main = list.filter(c => inc(c) === incomeWanted).sort(byOrder);
+  const other = list.filter(c => inc(c) !== incomeWanted).sort(byOrder);
+  return `<option value="">— scegli la categoria —</option><optgroup label="${incomeWanted ? 'Entrate' : 'Uscite'}">${main.map(opt).join('')}</optgroup>
+    <optgroup label="${incomeWanted ? 'Uscite (per un rimborso)' : 'Entrate (per una restituzione)'}">${other.map(opt).join('')}</optgroup>`;
 }
 function accOptions(selected, { exclude, allowEmpty, label = '— scegli il conto —' } = {}) {
   return (allowEmpty ? `<option value="">${label}</option>` : '') + accounts().filter(a => a.id !== exclude)
@@ -179,7 +181,7 @@ function viewHome() {
   for (const t of monthTx) {
     const a = M.rendicontoAmount(S, t); const v = M.voceOf(S, t.categoryId);
     if (!v) continue;
-    if (SECTIONS[v.section].income) ent += a; else { usc += a; perVoce[v.id] = (perVoce[v.id] || 0) + a; }
+    if (SECTIONS[v.section].income) ent += a; else { usc += a; perVoce[t.categoryId] = (perVoce[t.categoryId] || 0) + a; }
   }
   const top = Object.entries(perVoce).sort((a, b) => b[1] - a[1]).slice(0, 6);
   const max = top.length ? top[0][1] : 1;
@@ -314,7 +316,7 @@ function viewRendTable(year) {
     return `<tr><th colspan="2">${SECTIONS[sec].label}</th><th class="n">${hasB ? 'Reale' : ''}</th>${hasB ? '<th class="n">Previsto</th>' : ''}</tr>` + rows.map(v => {
       const val = R.totals[v.id] || 0, b = M.budgetFor(S, year, v.id);
       const pct = b ? Math.min(100, val / b * 100) : 0;
-      return `<tr class="click" data-a="voceTx" data-id="${v.id}"><td class="code">${esc(v.code)}</td><td>${esc(v.name)}${b ? `<div class="bar"><i class="${val > b && !SECTIONS[sec].income ? 'over' : ''}" style="width:${pct}%"></i></div>` : ''}</td><td class="n">${val ? money(val) : '<span class="muted">—</span>'}</td>${hasB ? `<td class="n muted small">${b ? money(b) : ''}</td>` : ''}</tr>`;
+      return `<tr class="click" data-a="voceTx" data-id="${v.id}"><td class="code">${esc(v.code)}</td><td>${esc(v.icon || '')} ${esc(v.name)}${b ? `<div class="bar"><i class="${val > b && !SECTIONS[sec].income ? 'over' : ''}" style="width:${pct}%"></i></div>` : ''}</td><td class="n">${val ? money(val) : '<span class="muted">—</span>'}</td>${hasB ? `<td class="n muted small">${b ? money(b) : ''}</td>` : ''}</tr>`;
     }).join('');
   };
   const tot = (l, v, c) => `<tr class="tot"><td></td><td>${l}</td><td class="n ${c}">${money(v)}</td>${hasB ? '<td></td>' : ''}</tr>`;
@@ -327,7 +329,7 @@ function viewRendTable(year) {
 }
 function viewPreventivo(year) {
   const vs = M.voci(S).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  const block = sec => `<tr><th colspan="2">${SECTIONS[sec].label}</th><th class="n">Preventivo</th></tr>` + vs.filter(v => v.section === sec).map(v =>
+  const block = sec => `<tr><th colspan="2">${SECTIONS[sec].label}</th><th class="n">Preventivo</th></tr>` + vs.filter(v => v.section === sec && !v.archived).map(v =>
     `<tr><td class="code">${esc(v.code)}</td><td>${esc(v.name)}</td><td class="n"><input class="i num" inputmode="decimal" data-a="budget" data-id="${v.id}" value="${M.budgetFor(S, year, v.id) ? String(M.budgetFor(S, year, v.id)).replace('.', ',') : ''}" placeholder="0"></td></tr>`).join('');
   let te = 0, tu = 0;
   for (const v of vs) { const b = M.budgetFor(S, year, v.id); if (SECTIONS[v.section].income) te += b; else tu += b; }
@@ -394,7 +396,7 @@ function viewAltro() {
     ${it('profilo', '👤', 'Dati personali', esc(prefs().name || 'Nome per il rendiconto'))}
     ${it('drive', '☁︎', 'Google Drive e copie di sicurezza', clientId() ? (Drive.hasToken() ? 'Collegato' : 'Da collegare') : 'Non configurato')}
   </div>
-  <p class="small muted" style="text-align:center">10% · versione 1.1 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
+  <p class="small muted" style="text-align:center">10% · versione 1.3 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
 }
 
 function viewProfilo() {
@@ -515,13 +517,13 @@ function viewConti() {
 
 // ---------- Categorie ----------
 function viewCategorie() {
-  const vs = M.voci(S);
-  const kids = id => live(S.categories).filter(c => c.parentId === id);
-  const block = sec => `<div class="section-title">${SECTIONS[sec].label}</div><div class="list">${vs.filter(v => v.section === sec).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(v =>
-    `<button class="item" data-a="editCat" data-id="${v.id}"><span class="ic">${v.icon || '🏷️'}</span><span class="tx"><div class="t">${esc(v.name)} ${v.archived ? '<span class="badge grey">archiviata</span>' : ''}</div><div class="s">voce del rendiconto · codice ${esc(v.code)}</div></span></button>` +
-    kids(v.id).map(k => `<button class="item" data-a="editCat" data-id="${k.id}" style="padding-left:34px"><span class="ic">${k.icon || '·'}</span><span class="tx"><div class="t">${esc(k.name)} ${k.archived ? '<span class="badge grey">archiviata</span>' : ''}</div><div class="s">conta come ${esc(v.code)}</div></span></button>`).join('')
-  ).join('')}</div>`;
-  return `<div class="card small">Le <b>voci</b> sono quelle del modello dell'economo. Puoi aggiungere <b>sottocategorie</b> (per esempio "Treno" dentro Attività pastorale): nel rendiconto si sommano alla voce. Puoi anche creare nuove voci.</div>
+  const all = live(S.categories);
+  const used = {};
+  for (const t of live(S.transactions)) if (t.categoryId) used[t.categoryId] = (used[t.categoryId] || 0) + 1;
+  const block = sec => `<div class="section-title">${SECTIONS[sec].label}</div><div class="list">${all.filter(c => c.section === sec).sort((a, b) => (a.archived - b.archived) || ((a.order ?? 0) - (b.order ?? 0))).map(c =>
+    `<button class="item" data-a="editCat" data-id="${c.id}"><span class="ic">${c.icon || '🏷️'}</span><span class="tx"><div class="t">${esc(c.name)} ${c.archived ? '<span class="badge grey">archiviata</span>' : ''}</div>
+    <div class="s">${used[c.id] ? used[c.id] + ' movimenti' : 'nessun movimento'}</div></span><span class="muted small">${esc(c.code || '')}</span></button>`).join('')}</div>`;
+  return `<div class="card small">Sono le categorie che scegli per ogni movimento e le stesse righe del rendiconto per l'economo. Puoi aggiungerne, rinominarle, spostarle tra ordinarie e straordinarie, o archiviarle.</div>
     <button class="btn block" data-a="editCat">+ Nuova categoria</button>
     ${block('EO')}${block('ES')}${block('UO')}${block('US')}`;
 }
@@ -593,13 +595,13 @@ function drawTxEditor() {
   const seg = (v, l) => `<button type="button" class="${t.type === v ? 'on' : ''}" data-a="edType" data-v="${v}">${l}</button>`;
   let catHtml = '';
   if (t.type !== 'giroconto') {
-    const list = t._showAll ? live(S.categories).filter(c => !c.archived).sort((a, b) => ((M.voceOf(S, a.id)?.order ?? 0) - (M.voceOf(S, b.id)?.order ?? 0))) : catsFor(t.type);
+    const list = t._showAll ? catsFor(t.type).concat(catsFor(t.type === 'entrata' ? 'uscita' : 'entrata')) : catsFor(t.type);
     const freq = {};
     for (const x of live(S.transactions)) if (x.categoryId && x.type === t.type) freq[x.categoryId] = (freq[x.categoryId] || 0) + 1;
     const sorted = [...list].sort((a, b) => (freq[b.id] || 0) - (freq[a.id] || 0));
-    const shown = t._showAll ? list : sorted.slice(0, 11);
+    const shown = t._showAll ? list : sorted.slice(0, 15);
     if (t.categoryId && !shown.find(c => c.id === t.categoryId) && cat(t.categoryId)) shown.unshift(cat(t.categoryId));
-    catHtml = `<div class="cats">${shown.map(c => `<button type="button" class="${c.id === t.categoryId ? 'on' : ''}" data-a="edCat" data-id="${c.id}"><span class="e">${c.icon || '🏷️'}</span>${esc(c.name.replace(/\s*\(.*\)$/, ''))}</button>`).join('')}
+    catHtml = `<div class="cats">${shown.map(c => `<button type="button" class="${c.id === t.categoryId ? 'on' : ''}" data-a="edCat" data-id="${c.id}"><span class="e">${c.icon || '🏷️'}</span>${esc(c.name.replace(/\s*\(.*\)$/, ''))}${t._showAll && M.isIncomeCat(S, c.id) !== (t.type === 'entrata') ? '<br><span class="small muted">rimborso</span>' : ''}</button>`).join('')}
       ${t._showAll ? '' : `<button type="button" data-a="edAllCats"><span class="e">⋯</span>Tutte</button>`}</div>
       <label class="f"><span>Conto</span><select class="i" data-ed="accountId">${accOptions(t.accountId)}</select></label>`;
     if (t.type === 'entrata') catHtml += `<p class="small muted" style="margin-top:-6px">È il rimborso di una spesa? Tocca «Tutte» e scegli la categoria della spesa: verrà ridotta.</p>`;
@@ -781,42 +783,48 @@ function openAccEditor(a) {
 // ---------------- editor categoria ----------------
 function openCatEditor(c) {
   const isNew = !c;
-  c = c ? { ...c } : { id: uid(), name: '', icon: '', section: 'UO', parentId: M.voci(S).find(v => v.code === 'atp')?.id || null, code: '', archived: false };
-  const vs = M.voci(S).filter(v => v.id !== c.id);
-  const isVoce = !c.parentId;
-  const hasKids = live(S.categories).some(x => x.parentId === c.id);
+  c = c ? { ...c } : { id: uid(), name: '', icon: '', section: 'UO', code: '', parentId: null, archived: false };
+  const n = live(S.transactions).filter(t => t.categoryId === c.id).length;
   openSheet(`<h3>${isNew ? 'Nuova categoria' : esc(c.name)}</h3>
-    <div class="row" style="gap:10px"><label class="f" style="width:80px"><span>Icona</span><input class="i" data-k="icon" value="${esc(c.icon || '')}" maxlength="4" style="text-align:center;font-size:20px"></label>
-    <label class="f" style="flex:1"><span>Nome</span><input class="i" data-k="name" value="${esc(c.name)}" placeholder="es. Treno, Benzina, Netflix"></label></div>
-    <label class="f"><span>Nel rendiconto</span><select class="i" data-k="mode" ${hasKids ? 'disabled' : ''}>
-      <option value="kid" ${!isVoce ? 'selected' : ''}>Si somma a una voce esistente</option><option value="voce" ${isVoce ? 'selected' : ''}>È una voce a sé</option></select></label>
-    <div data-show="kid"><label class="f"><span>Voce</span><select class="i" data-k="parentId">${['EO', 'ES', 'UO', 'US'].map(s => `<optgroup label="${SECTIONS[s].label}">${vs.filter(v => v.section === s).map(v => `<option value="${v.id}" ${v.id === c.parentId ? 'selected' : ''}>${esc(v.code)} · ${esc(v.name)}</option>`).join('')}</optgroup>`).join('')}</select></label></div>
-    <div data-show="voce"><label class="f"><span>Sezione</span><select class="i" data-k="section">${Object.entries(SECTIONS).map(([k, v]) => `<option value="${k}" ${c.section === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
-    <label class="f"><span>Codice (3 lettere, come nel modello)</span><input class="i" data-k="code" value="${esc(c.code || '')}" maxlength="6" placeholder="es. stu"></label>
-    <p class="small muted">Una nuova voce comparirà nel rendiconto per l'economo.</p></div>
+    <div class="row" style="gap:10px"><label class="f" style="width:80px"><span>Icona</span><input class="i" data-k="icon" value="${esc(c.icon || '')}" maxlength="4" style="text-align:center;font-size:20px" placeholder="🏷️"></label>
+    <label class="f" style="flex:1"><span>Nome</span><input class="i" data-k="name" value="${esc(c.name)}" placeholder="es. Benzina, Studio, Ospiti"></label></div>
+    <label class="f"><span>Tipo</span><select class="i" data-k="section">${Object.entries(SECTIONS).map(([k, v]) => `<option value="${k}" ${c.section === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
+    <label class="f"><span>Codice nel rendiconto (facoltativo)</span><input class="i" data-k="code" value="${esc(c.code || '')}" maxlength="6" placeholder="si crea da solo"></label>
+    ${!isNew && n ? `<label class="f"><span>Unisci a un'altra categoria</span><select class="i" data-k="mergeInto"><option value="">— no —</option>${live(S.categories).filter(x => x.id !== c.id && !x.archived && SECTIONS[x.section].income === SECTIONS[c.section].income).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(x => `<option value="${x.id}">${esc(x.icon || '')} ${esc(x.name)}</option>`).join('')}</select></label>
+      <p class="small muted" style="margin-top:-6px">Sposta i ${n} movimenti di questa categoria in quella scelta e archivia questa.</p>` : ''}
     <button class="btn block" data-a="catSave">Salva</button>
-    ${!isNew ? `<div class="btns" style="justify-content:flex-end;margin-top:8px"><button class="btn danger small" data-a="catArch">${c.archived ? 'Riattiva' : 'Archivia'}</button></div>
-      <p class="small muted">Una categoria archiviata non compare più nelle scelte, ma i movimenti passati restano.</p>` : ''}`, s => {
-    const modeSel = s.querySelector('[data-k=mode]');
-    const upd = () => s.querySelectorAll('[data-show]').forEach(d => { d.style.display = d.dataset.show === modeSel.value ? '' : 'none'; });
-    modeSel.onchange = upd; upd();
+    ${!isNew ? `<div class="btns" style="justify-content:flex-end;margin-top:8px"><button class="btn danger small" data-a="catArch">${c.archived ? 'Riattiva' : (n ? 'Archivia' : 'Elimina')}</button></div>
+      ${n ? '<p class="small muted">Una categoria archiviata non compare più nelle scelte; i movimenti passati restano.</p>' : ''}` : ''}`, s => {
     s.querySelector('[data-a=catSave]').onclick = () => {
       const v = {}; s.querySelectorAll('[data-k]').forEach(el => { v[el.dataset.k] = el.value; });
       if (!v.name.trim()) return toast('Scrivi il nome');
-      c.name = v.name.trim(); c.icon = v.icon.trim();
-      if (v.mode === 'kid') {
-        const p = byId(S.categories, v.parentId); if (!p) return toast('Scegli la voce');
-        c.parentId = p.id; c.section = p.section; c.code = p.code; c.order = c.order ?? 1000;
-      } else {
-        const code = v.code.trim().toLowerCase();
-        if (!code) return toast('Scrivi un codice');
-        if (M.voci(S).some(x => x.code === code && x.id !== c.id)) return toast('Codice già usato');
-        c.parentId = null; c.section = v.section; c.code = code;
-        if (c.order == null || c.order >= 1000) c.order = Math.max(0, ...M.voci(S).filter(x => x.section === v.section).map(x => x.order ?? 0)) + 0.5;
+      let code = (v.code || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (!code) {
+        const base = v.name.normalize('NFD').replace(/[^a-zA-Z]/g, '').toLowerCase().slice(0, 3) || 'cat';
+        code = base; let i = 2;
+        while (live(S.categories).some(x => x.code === code && x.id !== c.id)) code = base.slice(0, 2) + i++;
       }
+      if (live(S.categories).some(x => x.code === code && x.id !== c.id)) return toast('Codice già usato da un\'altra categoria');
+      if (v.mergeInto) {
+        const into = byId(S.categories, v.mergeInto);
+        if (!confirm(`Spostare i ${n} movimenti in «${into.name}» e archiviare «${c.name}»?`)) return;
+        for (const t of live(S.transactions)) if (t.categoryId === c.id) { t.categoryId = into.id; t.updatedAt = M.now(); }
+        for (const r of live(S.recurrings)) if (r.categoryId === c.id) { r.categoryId = into.id; r.updatedAt = M.now(); }
+        for (const r of live(S.rules)) if (r.categoryId === c.id) { r.categoryId = into.id; r.updatedAt = M.now(); }
+        c.archived = true;
+      }
+      const secChanged = c.section !== v.section;
+      Object.assign(c, { name: v.name.trim(), icon: v.icon.trim(), section: v.section, code, parentId: null });
+      // le nuove categorie vanno prima di «Altro», che resta in fondo
+      if (isNew || secChanged) c.order = Math.max(0, ...live(S.categories).filter(x => x.section === v.section && x.id !== c.id && !['var', 'riv'].includes(x.code)).map(x => x.order ?? 0)) + 0.01 + Math.random() / 1000;
       upsert(S, 'categories', c); closeSheet(); commit();
     };
-    s.querySelector('[data-a=catArch]')?.addEventListener('click', () => { const x = S.categories.find(y => y.id === c.id); x.archived = !x.archived; x.updatedAt = M.now(); closeSheet(); commit(); });
+    s.querySelector('[data-a=catArch]')?.addEventListener('click', () => {
+      const x = S.categories.find(y => y.id === c.id);
+      if (!n && !x.archived) { if (!confirm('Eliminare la categoria?')) return; remove(S, 'categories', c.id); }
+      else { x.archived = !x.archived; x.updatedAt = M.now(); }
+      closeSheet(); commit();
+    });
   });
 }
 
@@ -834,7 +842,7 @@ async function sync(interactive) {
     }
     syncing = true; ui.sync = 'busy'; ui.keepScroll = true; render();
     const { file, data } = await Drive.download();
-    if (data && data.version) S = M.mergeStates(S, data);
+    if (data && data.version) { S = M.mergeStates(S, data); M.upgradeCategories(S); }
     M.runRecurrings(S);
     await idbSet('state', S);
     await Drive.upload(file?.id, S);
@@ -1094,6 +1102,7 @@ document.addEventListener('visibilitychange', () => {
   if (S) {
     // aggiunge eventuali raccolte nuove
     for (const c of M.COLLECTIONS) if (!Array.isArray(S[c])) S[c] = [];
+    if (M.upgradeCategories(S)) persist();
     if (M.runRecurrings(S)) persist();
   }
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});

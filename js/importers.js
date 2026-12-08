@@ -1,5 +1,5 @@
 // 10% — lettura degli estratti conto e proposta delle categorie
-import { parseAmount, hash, round2, live, byId, uid, upsert, daysBetween, pad, now } from './model.js';
+import { SECTIONS, parseAmount, hash, round2, live, byId, uid, upsert, daysBetween, pad, now } from './model.js';
 
 // ---------- CSV robusto (virgolette, a capo dentro le celle, ; o ,) ----------
 export function parseCSV(text) {
@@ -251,23 +251,28 @@ const BUILTIN = [
   { re: /associazione civile comunita|comunita' sacerd|csfc/, code: 'con', income: false },
   // uscite
   { re: /wind tre|windtre|tim s\.p\.a|vodafone|iliad|ho\. mobile|fastweb/, code: 'tel' },
-  { re: /contributo casa|spese casa/, code: 'csc' },
+  { re: /contributo casa|spese casa|enel|acea|\bgas\b|condominio/, code: 'csc' },
+  { re: /affitto|canone locazione/, code: 'aff' },
   { re: /imposta di bollo|tasse|agenzia entrate|f24/, code: 'tax' },
   { re: /farmacia|parafarmacia|ospedale|medic|dentist|ottica/, code: 'spm' },
   { re: /libreria|feltrinelli|mondadori|edicola|giornal|scribd|kindle|audible/, code: 'glr' },
-  { re: /abbigliamento|calzature|decathlon|zara|ovs|h&m/, code: 'abb' },
+  { re: /abbigliamento|calzature|zara|ovs|h&m/, code: 'abb' },
+  { re: /decathlon|palestra|piscina|sport/, code: 'spo' },
+  { re: /barbiere|parrucchier|profumeria|erbolario|cosmetic/, code: 'cur' },
   { re: /articoli religiosi/, code: 'atp' },
-  { re: /stazioni di servizio|carburant|\beni\d*|tamoil|\bq8\b|\bip\b|\besso\b|agip|pedaggi|autostrade|telepass/, code: 'atp' },
-  { re: /italotreno|trenitalia|italo |frecciarossa|\bnugo\b/, code: 'atp' },
+  { re: /assicurazion|officina|gommista|meccanic|revisione/, code: 'aut' },
+  { re: /stazioni di servizio|carburant|\beni\d*|tamoil|\bq8\b|\bip\b|\besso\b|agip|pedaggi|autostrade|telepass/, code: 'tra' },
+  { re: /italotreno|trenitalia|italo |frecciarossa|\bnugo\b|atac|metro|taxi|dott |lime /, code: 'tra' },
   { re: /air france|transavia|ryanair|easyjet|vueling|ita airways|alitalia|booking\.com|airbnb|hotel/, code: 'vva' },
-  { re: /assicurazion/, code: 'aus' },
-  { re: /fast food|bar, tavola calda|ristorant|pizz|mc donald|cinema|teatro|museo|netflix|spotify|disney|dazn/, code: 'ind' },
+  { re: /fast food|bar, tavola calda|ristorant|pizz|mc donald|pasticceri|gelater|supermercato|coop |conad|esselunga|eurospar|carrefour|lidl|pam /, code: 'cib' },
+  { re: /netflix|spotify|disney|dazn|apple\.com\/bill|icloud|prime video|anthropic|claude/, code: 'abo' },
+  { re: /cinema|teatro|museo|ticketone|vivaticket/, code: 'ind' },
   { re: /canone carta|commissioni|spese tenuta|canone \/ forfait/, code: 'var' },
-  { re: /supermercato|coop |conad|esselunga|eurospar|carrefour|lidl|pam |tabacc|amazon/, code: 'var' },
+  { re: /tabacc|amazon/, code: 'var' },
 ];
 
 function catByCode(state, code) {
-  return live(state.categories).find(c => c.code === code && !c.parentId);
+  return live(state.categories).find(c => c.code === code && !c.archived);
 }
 function findAccountFor(state, hint, excludeId) {
   const accs = live(state.accounts).filter(a => a.id !== excludeId && !a.archived);
@@ -457,18 +462,23 @@ export function applyLearned(state) {
 // Abbinamento proposto tra le categorie dell'app precedente e le voci del rendiconto
 const OLDCAT_GUESS = {
   out: [
-    [/cibo|aliment|spesa|ristor|bar|pranz|cena/, 'var'], [/trasport|treno|benzin|carbur|auto|taxi|bus|metro/, 'atp'],
-    [/regal/, 'reg'], [/libr|rivist|giornal/, 'glr'], [/tempo libero|svago|divertim|abbonament|attivit. fisic|sport|palestr/, 'ind'],
-    [/benefic|carit|donaz/, 'cav'], [/telefon|cellular/, 'tel'], [/affitto|casa/, 'csc'], [/salute|medic|farmac/, 'spm'],
-    [/abbigl|vestit/, 'abb'], [/tasse|impost/, 'tax'], [/viaggi di comunit|ritir|esercizi/, 'rit'], [/viagg|vacanz/, 'vva'],
-    [/pastoral/, 'atp'], [/contributo csfc|associazione/, 'con'], [/assicuraz/, 'aus'], [/previdenz|pension/, 'pre'],
+    [/cibo|aliment|spesa|ristor|bar|pranz|cena/, 'cib'], [/affitto/, 'aff'], [/casa|utenz/, 'csc'], [/trasport|treno|benzin|carbur|taxi|bus|metro/, 'tra'],
+    [/auto|scooter|moto|assicuraz/, 'aut'], [/regal/, 'reg'], [/libr|rivist|giornal/, 'glr'], [/abbonament/, 'abo'], [/tempo libero|svago|divertim/, 'ind'],
+    [/attivit. fisic|sport|palestr/, 'spo'], [/benefic|carit|donaz/, 'cav'], [/telefon|cellular/, 'tel'], [/salute|medic|farmac/, 'spm'],
+    [/abbigl|vestit/, 'abb'], [/cura person|igiene/, 'cur'], [/formazion|cors|studio/, 'for'], [/tasse|impost/, 'tax'],
+    [/viaggi di comunit|ritir|esercizi/, 'rit'], [/viagg|vacanz/, 'vva'], [/pastoral/, 'atp'], [/contributo csfc|associazione/, 'con'],
+    [/comunit/, 'cam'], [/previdenz|pension/, 'pre'],
   ],
   in: [
-    [/isc|sostentamento|stipendio parroc/, 'rap'], [/parrocch|mess/, 'mes'], [/interess/, 'iba'], [/offert|regal|dono/, 'off'],
-    [/attivit. pastoral/, 'off'], [/universit|stipend|lavoro|compens/, 'ast'], [/rimbors/, 'ras'],
+    [/isc|sostentamento/, 'rap'], [/parrocch|mess/, 'mes'], [/interess/, 'iba'], [/attivit. pastoral|matrimon/, 'apa'], [/regal|dono/, 'rgr'],
+    [/offert/, 'off'], [/universit|stipend|lavoro|compens/, 'ast'], [/rimbors/, 'ras'],
   ],
 };
 export function guessOldCat(state, dir, name) {
+  const n0 = name.trim().toLowerCase();
+  const kids = live(state.categories).filter(c => !c.archived && SECTIONS_INCOME(c) === (dir === 'in'));
+  const same = kids.find(c => c.name.toLowerCase() === n0) || kids.find(c => (c.aliases || []).includes(n0));
+  if (same) return same.id;
   const saved = live(state.rules).find(r => r.dir === 'map' && r.key === `oldcat:${dir}:${name.toLowerCase()}`);
   if (saved && byId(state.categories, saved.categoryId)) return saved.categoryId;
   const n = name.toLowerCase();
@@ -529,3 +539,5 @@ export function commitAppImport(state, parsed, prep, map, { confirmed = true, fi
   }
   return { created };
 }
+
+function SECTIONS_INCOME(c) { return !!SECTIONS[c.section]?.income; }

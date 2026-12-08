@@ -24,34 +24,48 @@ export const FREQS = {
   year: { label: 'Ogni anno', unit: 'm', n: 12 },
 };
 
-// Voci del modello dell'economo (Rendiconto CSFC)
-const DEFAULT_VOCI = [
-  ['EO', 'rap', 'Remunerazione da attività pastorale', '⛪'],
-  ['EO', 'ast', 'Altri stipendi', '💼'],
-  ['EO', 'mes', 'SS. Messe', '🕯️'],
-  ['EO', 'iba', 'Interessi bancari', '🏦'],
-  ['ES', 'off', 'Offerte', '🎁'],
-  ['ES', 'ras', 'Rimborsi da Associazione', '↩️'],
-  ['ES', 'riv', 'Ricavi vari e diversi', '➕'],
-  ['UO', 'atp', 'Attività pastorale (compr. benzina e viaggi)', '✝️'],
-  ['UO', 'csc', 'Contributo spese casa', '🏠'],
-  ['UO', 'tel', 'Telefono personale', '📱'],
-  ['UO', 'tax', 'Tasse', '🧾'],
-  ['UO', 'vva', 'Viaggi e vacanze personali (comp. benzina)', '🧳'],
-  ['UO', 'rit', 'Ritiri e incontri (comp. benzina)', '🙏'],
-  ['UO', 'aus', 'Automobile assicurazione', '🚗'],
-  ['UO', 'man', 'Automobile manutenzione', '🔧'],
-  ['UO', 'pre', 'Previdenza (pensione, infortuni, malattia)', '🛡️'],
-  ['UO', 'ocf', 'Offerte Casa Formazione', '🏫'],
-  ['UO', 'con', 'Contributo Associazione CSFC', '🤝'],
-  ['UO', 'cav', 'Carità varie', '❤️'],
-  ['UO', 'reg', 'Regalie', '🎀'],
-  ['UO', 'abb', 'Abbigliamento', '👔'],
-  ['UO', 'glr', 'Giornali - libri - riviste', '📚'],
-  ['UO', 'ind', 'Intrattenimenti e divertimenti', '🎭'],
-  ['UO', 'var', 'Varie', '🧺'],
-  ['US', 'spm', 'Spese mediche', '💊'],
-  ['US', 'alt', 'Altro', '📦'],
+// Categorie (un solo livello). Modello: le categorie della vecchia app; integrate con le voci utili del modello dell'economo.
+// [sezione, codice, nome, icona, altri nomi riconosciuti]
+export const DEFAULT_CATEGORIES = [
+  // entrate ordinarie
+  ['EO', 'rap', 'ISC', '⛪', ['sostentamento clero', 'remunerazione da attività pastorale', 'remunerazione']],
+  ['EO', 'mes', 'Parrocchia', '🕯️', ['messe', 'ss. messe']],
+  ['EO', 'ast', 'Università', '🎓', ['altri stipendi', 'stipendio', 'compensi', 'lavoro']],
+  ['EO', 'iba', 'Interessi', '🏦', ['interessi bancari']],
+  // entrate straordinarie
+  ['ES', 'off', 'Offerte', '🎁', ['contributo genitori']],
+  ['ES', 'apa', 'Attività pastorali', '💒', ['matrimoni', 'battesimi']],
+  ['ES', 'rgr', 'Regali', '🎀', ['regali ricevuti']],
+  ['ES', 'ras', 'Rimborsi CSFC', '↩️', ['rimborsi da associazione', 'rimborsi']],
+  ['ES', 'riv', 'Altro', '➕', ['ricavi vari e diversi', 'varie']],
+  // uscite ordinarie
+  ['UO', 'cib', 'Cibo', '🍽️', ['alimentari', 'spesa', 'ristorante', 'bar']],
+  ['UO', 'csc', 'Casa', '🏠', ['contributo spese casa', 'utenze']],
+  ['UO', 'aff', 'Affitto', '🔑', []],
+  ['UO', 'tra', 'Trasporti', '🚆', ['trasporto', 'treni', 'benzina', 'carburante']],
+  ['UO', 'aut', 'Auto e scooter', '🛵', ['automobile assicurazione', 'automobile manutenzione', 'assicurazione', 'manutenzione']],
+  ['UO', 'atp', 'Pastorale', '✝️', ['attività pastorale', 'attività pastorale (compr. benzina e viaggi)']],
+  ['UO', 'rit', 'Viaggi di comunità', '🙏', ['ritiri e incontri', 'ritiri e incontri (comp. benzina)', 'esercizi spirituali']],
+  ['UO', 'vva', 'Viaggi e vacanze', '🧳', ['viaggi e vacanze personali', 'viaggi e vacanze personali (comp. benzina)', 'vacanze']],
+  ['UO', 'tel', 'Telefono', '📱', ['telefono personale']],
+  ['UO', 'abo', 'Abbonamenti', '📺', []],
+  ['UO', 'ind', 'Tempo libero', '🎭', ['intrattenimenti e divertimenti', 'svago']],
+  ['UO', 'spo', 'Attività fisica', '🏃', ['sport', 'palestra']],
+  ['UO', 'glr', 'Libri e riviste', '📚', ['giornali - libri - riviste', 'libri', 'giornali']],
+  ['UO', 'for', 'Formazione', '🎓', ['corsi', 'studio']],
+  ['UO', 'abb', 'Abbigliamento', '👔', ['vestiti']],
+  ['UO', 'cur', 'Cura personale', '💇', ['igiene', 'barbiere']],
+  ['UO', 'spm', 'Salute', '💊', ['spese mediche', 'farmacia']],
+  ['UO', 'reg', 'Regali', '🎁', ['regalie']],
+  ['UO', 'cav', 'Beneficenza', '❤️', ['carità varie', 'carità']],
+  ['UO', 'cam', 'Comunità di amicizia', '🤝', []],
+  ['UO', 'con', 'Contributo CSFC', '🏛️', ['contributo associazione csfc', 'contributo associazione']],
+  ['UO', 'ocf', 'Offerte Casa Formazione', '🏫', []],
+  ['UO', 'pre', 'Previdenza', '🛡️', ['previdenza (pensione, infortuni, malattia)', 'pensione']],
+  ['UO', 'tax', 'Tasse', '🧾', ['imposte']],
+  ['UO', 'var', 'Altro', '🧺', ['varie']],
+  // uscite straordinarie
+  ['US', 'alt', 'Spese straordinarie', '📦', ['altro (straordinario)']],
 ];
 
 export const COLLECTIONS = ['accounts', 'categories', 'transactions', 'recurrings', 'rules', 'budgets', 'notes', 'prefs'];
@@ -119,15 +133,79 @@ export function emptyState() {
 }
 
 export function defaultCategories() {
-  return DEFAULT_VOCI.map(([section, code, name, icon], i) => ({
-    id: 'cat-' + code, code, name, section, icon, parentId: null, order: i, archived: false, updatedAt: 1,
+  return DEFAULT_CATEGORIES.map(([section, code, name, icon, aliases], i) => ({
+    id: 'cat-' + code, code, name, section, icon, aliases, parentId: null, order: i, archived: false, updatedAt: 1,
   }));
+}
+
+export const CATS_VERSION = 3;
+// Vecchie categorie che confluiscono in una nuova (codice vecchio → codice nuovo)
+const MERGED = { aus: 'aut', man: 'aut' };
+// Sottocategorie della versione 1.2 → categoria unica
+const V12 = {
+  'out-cibo': 'cib', 'out-casa': 'csc', 'out-affitto': 'aff', 'out-trasporti': 'tra', 'out-pastorale': 'atp', 'out-viaggi': 'vva',
+  'out-viaggi-comunita': 'rit', 'out-veicoli-ass': 'aut', 'out-veicoli-man': 'aut', 'out-telefono': 'tel', 'out-abbonamenti': 'abo',
+  'out-tempo-libero': 'ind', 'out-attivita-fisica': 'spo', 'out-libri': 'glr', 'out-formazione': 'for', 'out-abbigliamento': 'abb',
+  'out-cura': 'cur', 'out-salute': 'spm', 'out-regali': 'reg', 'out-beneficenza': 'cav', 'out-comunita-amicizia': 'cam',
+  'out-contributo-csfc': 'con', 'out-casa-formazione': 'ocf', 'out-tasse': 'tax', 'out-previdenza': 'pre', 'out-altro': 'var',
+  'out-straordinarie': 'alt', 'in-isc': 'rap', 'in-parrocchia': 'mes', 'in-universita': 'ast', 'in-attivita-pastorali': 'apa',
+  'in-offerte': 'off', 'in-regali': 'rgr', 'in-rimborsi-csfc': 'ras', 'in-interessi': 'iba', 'in-altro': 'riv',
+};
+
+// Passa i dati delle versioni precedenti alle categorie a un solo livello (una volta sola per dispositivo; il risultato è uguale ovunque)
+export function upgradeCategories(state) {
+  const p = live(state.prefs)[0];
+  if (!p || (p.catsVersion || 0) >= CATS_VERSION) {
+    // aggiunge comunque le categorie predefinite mancanti (dati arrivati da un altro dispositivo)
+    let ch = false;
+    for (const c of defaultCategories()) if (!state.categories.find(x => x.id === c.id)) { state.categories.push(c); ch = true; }
+    return ch;
+  }
+  const t0 = now();
+  const defs = defaultCategories();
+  for (const d of defs) {
+    const ex = state.categories.find(x => x.id === d.id);
+    if (!ex) state.categories.push({ ...d, updatedAt: t0 });
+    else Object.assign(ex, { name: d.name, icon: d.icon, section: d.section, order: d.order, aliases: d.aliases, parentId: null, deleted: false, archived: false, updatedAt: t0 });
+  }
+  const target = id => {
+    if (!id) return id;
+    if (id.startsWith('cc-')) return 'cat-' + (V12[id.slice(3)] || 'var');
+    const code = id.startsWith('cat-') ? id.slice(4) : null;
+    if (code && MERGED[code]) return 'cat-' + MERGED[code];
+    return id;
+  };
+  const norm = x => String(x || '').trim().toLowerCase();
+  const all = live(state.categories);
+  for (const t of state.transactions) {
+    let id = target(t.categoryId);
+    // movimenti della vecchia app: tornano alla loro categoria originale
+    if (t.oldCategory && t.type !== 'giroconto') {
+      const inc = t.type === 'entrata';
+      const same = defs.find(d => SECTIONS[d.section].income === inc && (norm(d.name) === norm(t.oldCategory) || d.aliases.includes(norm(t.oldCategory))));
+      if (same) id = same.id;
+    }
+    if (id !== t.categoryId) { t.categoryId = id; t.updatedAt = t0; }
+  }
+  for (const coll of ['recurrings', 'rules']) for (const r of state[coll]) { const id = target(r.categoryId); if (id !== r.categoryId) { r.categoryId = id; r.updatedAt = t0; } }
+  for (const b of state.budgets) { const id = target(b.categoryId); if (id !== b.categoryId) { b.deleted = true; b.updatedAt = t0; } }
+  // via le sottocategorie della 1.2 e le categorie confluite
+  for (const c of state.categories) {
+    if (c.id.startsWith('cc-') || (c.id.startsWith('cat-') && MERGED[c.id.slice(4)])) { if (!c.deleted) { c.deleted = true; c.updatedAt = t0; } }
+    else if (c.parentId) { c.parentId = null; c.updatedAt = t0; }
+  }
+  p.catsVersion = CATS_VERSION; p.updatedAt = t0;
+  return true;
+}
+
+export function pickable(state) {
+  return live(state.categories).filter(c => !c.archived);
 }
 
 export function createInitialState({ name = '', startYear = 2027, accounts = [] } = {}) {
   const s = emptyState();
   s.categories = defaultCategories();
-  s.prefs = [{ id: 'prefs', name, startYear, updatedAt: now() }];
+  s.prefs = [{ id: 'prefs', name, startYear, catsVersion: CATS_VERSION, updatedAt: now() }];
   s.accounts = accounts.map((a, i) => ({
     id: uid(), name: a.name, kind: a.kind, opening: round2(a.opening || 0),
     format: a.format || null, order: i, archived: false, updatedAt: now(),

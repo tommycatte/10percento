@@ -70,7 +70,7 @@ export async function buildWorkbook(state, year) {
     ws.columns = [{ width: 7 }, { width: 44 }, { width: 14 }, { width: 3 }, { width: 7 }, { width: 46 }, { width: 14 }];
     ws.getCell('A1').value = title; ws.getCell('A1').font = { bold: true, size: 13 };
     ws.getCell('A3').value = 'Cognome e Nome:'; ws.getCell('C3').value = name; ws.getCell('C3').font = { bold: true };
-    const vs = voci(state).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    const vs = voci(state).filter(v => !v.archived || rend.totals[v.id] || budgetFor(state, year, v.id)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     const put = (side, startRow, blocks) => {
       const [cc, nc, vc] = side === 'L' ? ['A', 'B', 'C'] : ['E', 'F', 'G'];
       let row = startRow;
