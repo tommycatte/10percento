@@ -150,6 +150,42 @@ export function detectAndParse(sheets, fileName = '') {
       return { format: 'bpm', label: 'Banco BPM — lista movimenti', rows, totals: null };
     }
   }
+  // Esportazione di un'app di spese (fogli Spese / Entrate / Bonifici con colonna Categoria)
+  const appSheets = sheets.filter(sh => findHeader(sh.rows, ['data e ora', 'categoria', 'conto', 'importo in valuta del conto']) >= 0);
+  if (appSheets.length) {
+    const rows = [], transfers = [], cats = {}, olds = new Set();
+    for (const sh of sheets) {
+      const isTr = /bonific|trasfer/i.test(sh.name);
+      const hi = isTr ? findHeader(sh.rows, ['data e ora', 'in uscita', 'in entrata']) : findHeader(sh.rows, ['data e ora', 'categoria', 'conto']);
+      if (hi < 0) continue;
+      const H = sh.rows[hi];
+      if (isTr) {
+        const ci = { d: col(H, 'data e ora'), from: col(H, 'in uscita'), to: col(H, 'in entrata'), amt: col(H, 'importo nella valuta in uscita'), com: col(H, 'commento') };
+        for (const r of sh.rows.slice(hi + 1)) {
+          const date = toISO(r[ci.d], 'dmy'); const a = parseAmount(r[ci.amt]);
+          if (!date || isNaN(a) || !a) continue;
+          const from = cellText(r[ci.from]).trim(), to = cellText(r[ci.to]).trim();
+          olds.add(from); olds.add(to);
+          transfers.push({ date, amount: round2(Math.abs(a)), from, to, comment: ci.com >= 0 ? cellText(r[ci.com]).trim() : '' });
+        }
+        continue;
+      }
+      const dir = /entrat|incom|redd/i.test(sh.name) ? 'in' : 'out';
+      const ci = { d: col(H, 'data e ora'), cat: col(H, 'categoria'), acc: col(H, 'conto'), amt: col(H, 'importo in valuta del conto'), com: col(H, 'commento') };
+      for (const r of sh.rows.slice(hi + 1)) {
+        const date = toISO(r[ci.d], 'dmy'); const a = parseAmount(r[ci.amt]);
+        if (!date || isNaN(a) || !a) continue;
+        const cat = cellText(r[ci.cat]).trim() || 'Senza categoria';
+        const oldAcc = cellText(r[ci.acc]).trim();
+        olds.add(oldAcc);
+        const key = dir + ':' + cat;
+        cats[key] = cats[key] || { dir, name: cat, count: 0, total: 0 };
+        cats[key].count++; cats[key].total = round2(cats[key].total + Math.abs(a));
+        rows.push({ date, amount: round2(dir === 'in' ? Math.abs(a) : -Math.abs(a)), desc: ci.com >= 0 ? cellText(r[ci.com]).trim() : '', oldCat: cat, oldAcc, dir });
+      }
+    }
+    return { format: 'app', label: 'Esportazione di un\'app di spese (con categorie)', rows, transfers, cats: Object.values(cats).sort((x, y) => y.count - x.count), oldAccounts: [...olds].filter(Boolean), totals: null };
+  }
   // Formato generico: Data + Importo (oppure Entrate/Uscite) + Descrizione
   for (const sh of sheets) {
     const hi = findHeader(sh.rows, ['data']);
@@ -415,4 +451,81 @@ export function applyLearned(state) {
     if (sug.why === 'imparato' && sug.categoryId) { t.categoryId = sug.categoryId; t.suggested = 'come prima'; t.updatedAt = now(); n++; }
   }
   return n;
+}
+
+// ---------- esportazione di un'app di spese: categorie già assegnate ----------
+// Abbinamento proposto tra le categorie dell'app precedente e le voci del rendiconto
+const OLDCAT_GUESS = {
+  out: [
+    [/cibo|aliment|spesa|ristor|bar|pranz|cena/, 'var'], [/trasport|treno|benzin|carbur|auto|taxi|bus|metro/, 'atp'],
+    [/regal/, 'reg'], [/libr|rivist|giornal/, 'glr'], [/tempo libero|svago|divertim|abbonament|attivit. fisic|sport|palestr/, 'ind'],
+    [/benefic|carit|donaz/, 'cav'], [/telefon|cellular/, 'tel'], [/affitto|casa/, 'csc'], [/salute|medic|farmac/, 'spm'],
+    [/abbigl|vestit/, 'abb'], [/tasse|impost/, 'tax'], [/viaggi di comunit|ritir|esercizi/, 'rit'], [/viagg|vacanz/, 'vva'],
+    [/pastoral/, 'atp'], [/contributo csfc|associazione/, 'con'], [/assicuraz/, 'aus'], [/previdenz|pension/, 'pre'],
+  ],
+  in: [
+    [/isc|sostentamento|stipendio parroc/, 'rap'], [/parrocch|mess/, 'mes'], [/interess/, 'iba'], [/offert|regal|dono/, 'off'],
+    [/attivit. pastoral/, 'off'], [/universit|stipend|lavoro|compens/, 'ast'], [/rimbors/, 'ras'],
+  ],
+};
+export function guessOldCat(state, dir, name) {
+  const saved = live(state.rules).find(r => r.dir === 'map' && r.key === `oldcat:${dir}:${name.toLowerCase()}`);
+  if (saved && byId(state.categories, saved.categoryId)) return saved.categoryId;
+  const n = name.toLowerCase();
+  for (const [re, code] of OLDCAT_GUESS[dir]) if (re.test(n)) { const c = catByCode(state, code); if (c) return c.id; }
+  const c = catByCode(state, dir === 'in' ? 'riv' : 'var');
+  return c ? c.id : null;
+}
+
+export function prepareAppImport(state, parsed) {
+  const seen = {}; let dups = 0; const fresh = [];
+  for (const row of parsed.rows) {
+    const base = `app|${row.date}|${row.amount}|${row.oldCat}|${row.oldAcc}|${row.desc}`;
+    seen[base] = (seen[base] || 0) + 1;
+    const id = 'imp-' + hash(base + '|' + seen[base]);
+    if (state.transactions.find(t => t.id === id)) dups++; else fresh.push({ id, row });
+  }
+  const freshTr = [];
+  for (const tr of parsed.transfers || []) {
+    const base = `appgir|${tr.date}|${tr.amount}|${tr.from}|${tr.to}|${tr.comment}`;
+    seen[base] = (seen[base] || 0) + 1;
+    const id = 'imp-' + hash(base + '|' + seen[base]);
+    if (state.transactions.find(t => t.id === id)) dups++; else freshTr.push({ id, tr });
+  }
+  return { fresh, freshTr, duplicates: dups };
+}
+
+// map: { cats: {'out:Cibo': catId}, accounts: {'Tommy': accountId} }
+export function commitAppImport(state, parsed, prep, map, { confirmed = true, fileName = '' } = {}) {
+  let created = 0;
+  for (const { id, row } of prep.fresh) {
+    const accountId = map.accounts[row.oldAcc];
+    const categoryId = map.cats[row.dir + ':' + row.oldCat] || null;
+    upsert(state, 'transactions', {
+      id, date: row.date, amount: Math.abs(row.amount), type: row.dir === 'in' ? 'entrata' : 'uscita',
+      accountId, categoryId, note: row.desc || '', bankText: '', oldCategory: row.oldCat,
+      status: confirmed && categoryId && accountId ? 'ok' : 'pending',
+      source: { kind: 'import', format: 'app', file: fileName }, links: [], importAccountId: accountId, importDir: row.dir,
+    });
+    created++;
+  }
+  for (const { id, tr } of prep.freshTr) {
+    const a = map.accounts[tr.from], b = map.accounts[tr.to];
+    if (a && b && a === b) continue; // due conti vecchi uniti nello stesso conto: non è un movimento
+    upsert(state, 'transactions', {
+      id, date: tr.date, amount: tr.amount, type: 'giroconto', accountId: a || null, toAccountId: b || null, note: tr.comment || '',
+      status: confirmed && a && b ? 'ok' : 'pending', source: { kind: 'import', format: 'app', file: fileName }, links: [],
+    });
+    created++;
+  }
+  // ricorda gli abbinamenti per la prossima volta
+  for (const [k, catId] of Object.entries(map.cats)) {
+    if (!catId) continue;
+    const [dir, ...rest] = k.split(':');
+    const key = `oldcat:${dir}:${rest.join(':').toLowerCase()}`;
+    const r = live(state.rules).find(x => x.dir === 'map' && x.key === key) || { id: uid(), dir: 'map', key };
+    r.categoryId = catId; r.type = 'categoria';
+    upsert(state, 'rules', r);
+  }
+  return { created };
 }

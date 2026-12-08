@@ -145,7 +145,7 @@ function render() {
 
 function topBar() {
   const titles = { home: '10%', movimenti: 'Movimenti', inbox: 'Da confermare', rendiconto: 'Rendiconto', altro: 'Altro', ricorrenti: 'Ricorrenti',
-    importa: 'Importa estratto conto', conti: 'Conti', categorie: 'Categorie', drive: 'Google Drive e copie', profilo: 'Dati personali' };
+    importa: 'Importa movimenti', conti: 'Conti', categorie: 'Categorie', drive: 'Google Drive e copie', profilo: 'Dati personali' };
   const sub = ['ricorrenti', 'importa', 'conti', 'categorie', 'drive', 'profilo'].includes(ui.view);
   let syncBtn = '';
   if (clientId()) {
@@ -387,14 +387,14 @@ function viewAltro() {
   const nr = live(S.recurrings).length;
   return `<div class="list">
     ${it('ricorrenti', '🔄', 'Movimenti ricorrenti', nr ? `${nr} impostati` : 'Abbonamenti, bollette, entrate fisse')}
-    ${it('importa', '📥', 'Importa estratto conto', 'Excel o CSV della banca e delle carte')}
+    ${it('importa', '📥', 'Importa movimenti', 'Estratti conto, file di un\'altra app, annulla un\'importazione')}
   </div><div class="list">
     ${it('conti', '🏦', 'Conti e carte', accounts().length + ' conti')}
     ${it('categorie', '🏷️', 'Categorie', 'Le voci del rendiconto e le tue sottocategorie')}
     ${it('profilo', '👤', 'Dati personali', esc(prefs().name || 'Nome per il rendiconto'))}
     ${it('drive', '☁︎', 'Google Drive e copie di sicurezza', clientId() ? (Drive.hasToken() ? 'Collegato' : 'Da collegare') : 'Non configurato')}
   </div>
-  <p class="small muted" style="text-align:center">10% · versione 1.0 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
+  <p class="small muted" style="text-align:center">10% · versione 1.1 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
 }
 
 function viewProfilo() {
@@ -429,9 +429,12 @@ function viewImporta() {
     • <b>Banco BPM</b>: dall'home banking scarica la <i>lista movimenti</i> in Excel.<br>
     • <b>American Express</b>: scarica l'estratto in <i>Excel</i> (va bene anche CSV).<br>
     • Altre banche: Excel o CSV con data, importo e descrizione.<br>
+    • <b>Un'altra app di spese</b> (Excel con i fogli Spese ed Entrate): le sue categorie vengono abbinate alle voci del rendiconto.<br>
     I movimenti arrivano in <b>Da confermare</b> con la categoria già proposta. Lo stesso file importato due volte non crea doppioni.</div>
     <label class="btn block" style="text-align:center;margin-bottom:14px">Scegli il file…<input type="file" accept=".xlsx,.xlsm,.csv,.txt,.xls,.pdf" data-on="importFile" hidden></label>`;
   if (importState?.error) html += `<div class="warn-box">${esc(importState.error)}</div>`;
+  if (importState?.parsed?.format === 'app') return html + viewImportApp();
+  if (!importState?.parsed) html += viewImportsDone();
   if (importState?.parsed) {
     const { parsed, fileName } = importState;
     const prep = I.prepareImport(S, parsed, importState.accountId);
@@ -450,6 +453,53 @@ function viewImporta() {
       }).join('')}${prep.fresh.length > 12 ? `<div class="item muted small" style="cursor:default">… e altri ${prep.fresh.length - 12}</div>` : ''}</div>` : ''}`;
   }
   return html;
+}
+
+// importazioni già fatte: si possono annullare in blocco
+function importGroups() {
+  const g = {};
+  for (const t of live(S.transactions)) {
+    if (t.source?.kind !== 'import') continue;
+    const k = (t.source.file || 'file senza nome') + '|' + (t.source.format || '');
+    g[k] = g[k] || { key: k, file: t.source.file || 'file senza nome', format: t.source.format, n: 0, pending: 0, from: t.date, to: t.date };
+    g[k].n++; if (t.status === 'pending') g[k].pending++;
+    if (t.date < g[k].from) g[k].from = t.date; if (t.date > g[k].to) g[k].to = t.date;
+  }
+  return Object.values(g).sort((a, b) => b.to.localeCompare(a.to));
+}
+function viewImportsDone() {
+  const gs = importGroups();
+  if (!gs.length) return '';
+  return `<div class="section-title">Importazioni fatte</div><div class="list">${gs.map(g => `<div class="item" style="cursor:default"><span class="tx"><div class="t">${esc(g.file)}</div>
+    <div class="s">${g.n} movimenti${g.pending ? ` (${g.pending} da confermare)` : ''} · dal ${shortDate(g.from)} ${g.from.slice(0, 4)} al ${shortDate(g.to)} ${g.to.slice(0, 4)}</div></span>
+    <button class="btn danger small" data-a="undoImport" data-k="${esc(g.key)}">Elimina</button></div>`).join('')}</div>
+    <p class="small muted">«Elimina» toglie tutti i movimenti arrivati da quel file, anche quelli già confermati.</p>`;
+}
+
+function viewImportApp() {
+  const { parsed, fileName } = importState;
+  const prep = I.prepareAppImport(S, parsed);
+  importState.prep = prep;
+  const map = importState.map || (importState.map = { cats: {}, accounts: {} });
+  for (const c of parsed.cats) { const k = c.dir + ':' + c.name; if (!(k in map.cats)) map.cats[k] = I.guessOldCat(S, c.dir, c.name); }
+  for (const o of parsed.oldAccounts) if (!(o in map.accounts)) {
+    const same = accounts().find(a => a.name.toLowerCase() === o.toLowerCase());
+    map.accounts[o] = (same || accounts().find(a => a.kind === 'banca') || accounts()[0]).id;
+  }
+  const start = prefs().startYear;
+  const before = parsed.rows.filter(r => r.date < `${start}-01-01`).length;
+  const catRow = c => `<tr><td>${esc(c.name)}<div class="small muted">${c.count} · ${money(c.total)}</div></td>
+    <td><select class="i" data-a="mapCat" data-k="${esc(c.dir + ':' + c.name)}">${catOptions(c.dir === 'in' ? 'entrata' : 'uscita', map.cats[c.dir + ':' + c.name])}</select></td></tr>`;
+  const n = prep.fresh.length + prep.freshTr.length;
+  return `<div class="card"><h2>${esc(fileName)}</h2>
+    <p style="margin-top:0">Riconosciuto: <b>${esc(parsed.label)}</b>.<br>${parsed.rows.length + (parsed.transfers || []).length} movimenti: <b>${n} nuovi</b>${prep.duplicates ? `, ${prep.duplicates} già presenti (saltati)` : ''}.</p>
+    ${before ? `<div class="warn-box small">${before} movimenti sono precedenti al ${start}, il tuo primo anno: entreranno nel rendiconto del loro anno ma non cambiano i saldi dei conti. Se vuoi usare 10% anche per quell'anno, cambia il primo anno in <b>Altro → Dati personali</b> e i saldi iniziali dei conti.</div>` : ''}
+    <p class="small">Controlla a quale voce del rendiconto va ogni categoria della vecchia app. 10% si ricorderà queste scelte.</p></div>
+    <div class="card"><h2>Conti</h2><table class="r">${parsed.oldAccounts.map(o => `<tr><td>${esc(o)}</td><td><select class="i" data-a="mapAcc" data-k="${esc(o)}">${accOptions(map.accounts[o])}</select></td></tr>`).join('')}</table></div>
+    <div class="card"><h2>Categorie delle uscite</h2><table class="r">${parsed.cats.filter(c => c.dir === 'out').map(catRow).join('')}</table></div>
+    <div class="card"><h2>Categorie delle entrate</h2><table class="r">${parsed.cats.filter(c => c.dir === 'in').map(catRow).join('')}</table></div>
+    <label class="check"><input type="checkbox" data-on="appConfirmed" ${importState.confirmed !== false ? 'checked' : ''}><span>Registra i movimenti già confermati (altrimenti finiscono in «Da confermare»)</span></label>
+    <button class="btn block" data-a="doImportApp" ${n ? '' : 'disabled'}>Importa ${n} movimenti</button>`;
 }
 
 // ---------- Conti ----------
@@ -519,7 +569,9 @@ function viewOnboarding() {
       <input class="i num" name="op${i}" inputmode="decimal" placeholder="saldo 1/1" style="width:120px"><input type="hidden" name="n${i}" value="${n}"><input type="hidden" name="k${i}" value="${k}"></div>`).join('')}
     <p class="small muted">Per le carte di credito il saldo iniziale è quanto devi ancora pagare, con il segno meno.</p></div>
   <button class="btn block">Inizia</button></form>
-  <div class="card small" style="margin-top:14px">Hai già usato 10% su un altro dispositivo? Inizia e poi collega Google Drive da <b>Altro</b>: i dati arrivano da soli. <label class="btn ghost small">Oppure ripristina da file…<input type="file" accept=".json" data-on="importJson" hidden></label></div>
+  <div class="card" style="margin-top:14px"><b>Usi già 10% su un altro dispositivo?</b><p class="small muted" style="margin:4px 0 10px">Non compilare il modulo qui sopra: recupera i tuoi dati da Google Drive.</p>
+    ${clientId() ? `<button class="btn sec block" data-a="onbDrive">Recupera i miei dati da Google Drive</button>` : ''}
+    <label class="btn ghost small" style="margin-top:6px;display:inline-block">Oppure ripristina da un file di copia…<input type="file" accept=".json" data-on="importJson" hidden></label></div>
   </main>`;
 }
 
@@ -868,6 +920,24 @@ const actions = {
     commit();
     toast(`${res.created} movimenti da confermare${res.linked ? `, ${res.linked} abbinati a movimenti già presenti` : ''}`);
   },
+  doImportApp: () => {
+    const st = importState; if (!st?.prep) return;
+    if (Object.values(st.map.accounts).some(v => !v)) return toast('Scegli il conto per ogni conto della vecchia app');
+    const res = I.commitAppImport(S, st.parsed, st.prep, st.map, { confirmed: st.confirmed !== false, fileName: st.fileName });
+    importState = null;
+    const pend = pendingTx().length;
+    ui.view = pend ? 'inbox' : 'movimenti';
+    commit();
+    toast(`${res.created} movimenti importati con la loro categoria`);
+  },
+  undoImport: el => {
+    const g = importGroups().find(x => x.key === el.dataset.k); if (!g) return;
+    if (!confirm(`Eliminare i ${g.n} movimenti arrivati da «${g.file}»?`)) return;
+    const list = live(S.transactions).filter(t => t.source?.kind === 'import' && ((t.source.file || 'file senza nome') + '|' + (t.source.format || '')) === g.key);
+    list.forEach(t => { t.deleted = true; t.updatedAt = M.now(); });
+    ui.keepScroll = true; commit();
+    toast(`${list.length} movimenti eliminati`, () => { list.forEach(t => { t.deleted = false; t.updatedAt = M.now(); }); commit(); });
+  },
   openAcc: el => openAccEditor(el.dataset.id ? byId(S.accounts, el.dataset.id) : null),
   editCat: el => openCatEditor(el.dataset.id ? S.categories.find(c => c.id === el.dataset.id) : null),
   syncNow: () => { if (!clientId()) { ui.view = 'drive'; render(); return; } sync(true); },
@@ -889,6 +959,14 @@ const actions = {
     } catch (e) { toast(e.message); }
   },
   exportJson: () => download(new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' }), `10percento-copia-${todayStr()}.json`),
+  onbDrive: async () => {
+    // stato vuoto con le sole categorie predefinite (stessi identificativi su tutti i dispositivi)
+    S = M.emptyState(); S.categories = M.defaultCategories();
+    await sync(true);
+    if (ui.sync !== 'ok') { S = null; render(); if (ui.sync === 'need') toast('Accesso a Google non completato: riprova.'); return; }
+    if (!live(S.prefs).length) { S = null; render(); toast('Su Google Drive non ho trovato dati di 10% per questo account.'); }
+    else { ui.view = 'home'; persist(); render(); toast('Dati recuperati da Google Drive'); }
+  },
   hideInstall: () => { localStorage.setItem('10p-hide-install', '1'); render(); },
   clearClientId: () => { localStorage.removeItem('10p-client-id'); render(); },
 };
@@ -933,6 +1011,9 @@ document.addEventListener('change', async e => {
     if (t.importDir === 'in') t.accountId = el.value || null; else t.toAccountId = el.value || null;
     t.updatedAt = M.now(); ui.keepScroll = true; commit(); return;
   }
+  if (el.dataset.a === 'mapCat') { importState.map.cats[el.dataset.k] = el.value || null; return; }
+  if (el.dataset.a === 'mapAcc') { importState.map.accounts[el.dataset.k] = el.value || null; return; }
+  if (el.dataset.on === 'appConfirmed') { importState.confirmed = el.checked; return; }
   if (el.dataset.a === 'budget') { M.setBudget(S, ui.year, el.dataset.id, parseAmount(el.value) || 0); ui.keepScroll = true; commit(); return; }
   if (el.dataset.a === 'notaNum' || el.dataset.a === 'notaTxt') {
     const n = M.noteFor(S, ui.year);

@@ -1,6 +1,5 @@
 // Impostazioni di pubblicazione di 10%.
-// Incolla qui il "Client ID" creato su Google Cloud (vedi la guida). Esempio:
-// googleClientId: '1234567890-abcdefg.apps.googleusercontent.com'
+// Client ID di Google (progetto Google Cloud "10percento"), autorizzato per https://tommycatte.github.io
 window.APP_CONFIG = {
-  googleClientId: '',
+  googleClientId: '1017524495222-pvq2po3vt6t71sbdie46cmjvfbgd4anc.apps.googleusercontent.com',
 };
