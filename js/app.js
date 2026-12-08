@@ -289,7 +289,9 @@ function inboxCard(t) {
 
 // ---------- Rendiconto ----------
 function years() {
-  const ys = new Set([prefs().startYear, Number(todayStr().slice(0, 4))]);
+  const cur = Number(todayStr().slice(0, 4));
+  // anche l'anno prossimo, per compilarne il preventivo in anticipo
+  const ys = new Set([prefs().startYear, cur, cur + 1]);
   for (const t of live(S.transactions)) ys.add(Number(t.date.slice(0, 4)));
   return [...ys].filter(Boolean).sort();
 }
@@ -299,7 +301,8 @@ function viewRendiconto() {
   const tab = (v, l) => `<button class="${ui.rtab === v ? 'on' : ''}" data-a="rtab" data-v="${v}">${l}</button>`;
   const pend = pendingTx().filter(t => t.date.startsWith(String(year))).length;
   let html = `<div class="row between noprint" style="margin-bottom:10px"><select class="i" style="width:auto" data-on="year">${years().map(y => `<option ${y === year ? 'selected' : ''}>${y}</option>`).join('')}</select>
-    <button class="btn small" data-a="export">Esporta Excel per l'economo</button></div>
+    <button class="btn small" data-a="export">Excel per l'economo</button></div>
+    <p class="small muted noprint" style="margin:-4px 2px 10px">Il file contiene il rendiconto ${year} e il preventivo ${year + 1}.</p>
     <div class="seg noprint">${tab('rend', 'Rendiconto')}${tab('prev', 'Preventivo')}${tab('nota', 'Nota')}</div>
     ${pend ? `<div class="warn-box noprint">Ci sono <b>${pend}</b> movimenti del ${year} da confermare: non sono ancora inclusi. <button class="btn ghost small" data-a="go" data-v="inbox">Vai</button></div>` : ''}`;
   if (ui.rtab === 'prev') html += viewPreventivo(year);
@@ -333,7 +336,7 @@ function viewPreventivo(year) {
     `<tr><td class="code">${esc(v.code)}</td><td>${esc(v.name)}</td><td class="n"><input class="i num" inputmode="decimal" data-a="budget" data-id="${v.id}" value="${M.budgetFor(S, year, v.id) ? String(M.budgetFor(S, year, v.id)).replace('.', ',') : ''}" placeholder="0"></td></tr>`).join('');
   let te = 0, tu = 0;
   for (const v of vs) { const b = M.budgetFor(S, year, v.id); if (SECTIONS[v.section].income) te += b; else tu += b; }
-  return `<div class="card small">Il preventivo è facoltativo. Durante l'anno, nel rendiconto vedrai una barra che confronta le spese reali con quanto previsto.</div>
+  return `<div class="card small">Qui prepari quanto prevedi di incassare e spendere nel ${year}. All'economo il preventivo ${year} arriva insieme al rendiconto ${year - 1} (scegli il ${year - 1} in alto e tocca «Excel per l'economo»). Durante il ${year}, nel rendiconto, una barra confronta le spese reali con quanto previsto.</div>
     <div class="btns" style="margin-bottom:12px"><button class="btn sec small" data-a="copyBudget" data-y="${year}">Copia dal consuntivo ${year - 1}</button></div>
     <div class="card"><table class="r">${block('EO')}${block('ES')}<tr class="tot"><td></td><td>Totale entrate previste</td><td class="n">${money(te)}</td></tr></table></div>
     <div class="card"><table class="r">${block('UO')}${block('US')}<tr class="tot"><td></td><td>Totale uscite previste</td><td class="n">${money(tu)}</td></tr></table></div>
@@ -396,7 +399,7 @@ function viewAltro() {
     ${it('profilo', '👤', 'Dati personali', esc(prefs().name || 'Nome per il rendiconto'))}
     ${it('drive', '☁︎', 'Google Drive e copie di sicurezza', clientId() ? (Drive.hasToken() ? 'Collegato' : 'Da collegare') : 'Non configurato')}
   </div>
-  <p class="small muted" style="text-align:center">10% · versione 1.3.1 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
+  <p class="small muted" style="text-align:center">10% · versione 1.4 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
 }
 
 function viewProfilo() {
@@ -907,7 +910,9 @@ const actions = {
   export: async () => {
     try {
       toast('Preparo il file Excel…');
+      const hasNext = M.voci(S).some(v => M.budgetFor(S, ui.year + 1, v.id));
       const { buffer, fileName } = await exportXlsx(S, ui.year);
+      if (!hasNext) setTimeout(() => toast(`Il preventivo ${ui.year + 1} è vuoto: puoi compilarlo scegliendo il ${ui.year + 1} → Preventivo.`), 1200);
       download(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName);
     } catch (e) { toast('Esportazione non riuscita: ' + e.message); }
   },

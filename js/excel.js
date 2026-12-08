@@ -70,7 +70,7 @@ export async function buildWorkbook(state, year) {
     ws.columns = [{ width: 7 }, { width: 44 }, { width: 14 }, { width: 3 }, { width: 7 }, { width: 46 }, { width: 14 }];
     ws.getCell('A1').value = title; ws.getCell('A1').font = { bold: true, size: 13 };
     ws.getCell('A3').value = 'Cognome e Nome:'; ws.getCell('C3').value = name; ws.getCell('C3').font = { bold: true };
-    const vs = voci(state).filter(v => !v.archived || rend.totals[v.id] || budgetFor(state, year, v.id)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    const vs = voci(state).filter(v => !v.archived || rend.totals[v.id] || budgetFor(state, year + 1, v.id)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     const put = (side, startRow, blocks) => {
       const [cc, nc, vc] = side === 'L' ? ['A', 'B', 'C'] : ['E', 'F', 'G'];
       let row = startRow;
@@ -108,7 +108,8 @@ export async function buildWorkbook(state, year) {
   const R = layoutSheet(wsR, `Rendiconto in Euro dal 01.01.${year} al 31.12.${year}`, v => rend.totals[v.id] || 0,
     codeCell => `SUMIF(${RNG('C')},${codeCell},${RNG('B')})`);
   const wsP = wb.addWorksheet('Preventivo');
-  layoutSheet(wsP, `Preventivo in Euro dal 01.01.${year} al 31.12.${year}`, v => budgetFor(state, year, v.id) || 0, null);
+  // il preventivo consegnato insieme al rendiconto è quello dell'anno successivo
+  layoutSheet(wsP, `Preventivo in Euro dal 01.01.${year + 1} al 31.12.${year + 1}`, v => budgetFor(state, year + 1, v.id) || 0, null);
 
   // ---------- Nota al rendiconto ----------
   const N = nota(state, year);
@@ -217,5 +218,5 @@ export async function exportXlsx(state, year) {
   const buf = await wb.xlsx.writeBuffer();
   const p = prefs(state);
   const who = (p.name || 'rendiconto').replace(/[^\p{L}\d ._-]/gu, '').trim().replace(/\s+/g, '_');
-  return { buffer: buf, fileName: `Rendiconto_${year}_${who}.xlsx` };
+  return { buffer: buf, fileName: `Rendiconto_${year}_Preventivo_${year + 1}_${who}.xlsx` };
 }
