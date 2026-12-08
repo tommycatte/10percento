@@ -203,8 +203,11 @@ export function balance(state, accountId, untilDate /* incluso */) {
   const a = state.accounts.find(x => x.id === accountId);
   if (!a) return 0;
   let b = a.opening || 0;
+  // il saldo iniziale è al 1° gennaio del primo anno: i movimenti precedenti non lo modificano
+  const from = `${prefs(state).startYear}-01-01`;
   for (const tx of state.transactions) {
     if (untilDate && tx.date > untilDate) continue;
+    if (tx.date < from) continue;
     b += txEffect(tx, accountId);
   }
   return round2(b);
