@@ -1,5 +1,5 @@
 // 10% — funzionamento senza rete
-const VERSION = '10p-v1.3.0';
+const VERSION = '10p-v1.3.1';
 const SHELL = [
   './', 'index.html', 'style.css', 'config.js', 'manifest.webmanifest',
   'js/app.js', 'js/model.js', 'js/importers.js', 'js/excel.js', 'js/drive.js',

@@ -355,7 +355,8 @@ export function prepareImport(state, parsed, accountId) {
     const base = row.ref ? `${accountId}|ref|${row.ref}` : `${accountId}|${row.date}|${row.amount}|${norm(row.desc)}`;
     seen[base] = (seen[base] || 0) + 1;
     const id = 'imp-' + hash(base + '|' + seen[base]);
-    const exists = state.transactions.find(t => t.id === id || (t.links || []).includes(id));
+    // i movimenti eliminati non contano: reimportando il file tornano
+    const exists = live(state.transactions).find(t => t.id === id || (t.links || []).includes(id));
     const sug = suggest(state, row, account);
     items.push({ id, row, sug, duplicate: !!exists });
   }
@@ -476,11 +477,11 @@ const OLDCAT_GUESS = {
 };
 export function guessOldCat(state, dir, name) {
   const n0 = name.trim().toLowerCase();
+  const saved = live(state.rules).find(r => r.dir === 'map' && r.key === `oldcat:${dir}:${n0}`);
+  if (saved && byId(state.categories, saved.categoryId) && !byId(state.categories, saved.categoryId).archived) return saved.categoryId;
   const kids = live(state.categories).filter(c => !c.archived && SECTIONS_INCOME(c) === (dir === 'in'));
   const same = kids.find(c => c.name.toLowerCase() === n0) || kids.find(c => (c.aliases || []).includes(n0));
   if (same) return same.id;
-  const saved = live(state.rules).find(r => r.dir === 'map' && r.key === `oldcat:${dir}:${name.toLowerCase()}`);
-  if (saved && byId(state.categories, saved.categoryId)) return saved.categoryId;
   const n = name.toLowerCase();
   for (const [re, code] of OLDCAT_GUESS[dir]) if (re.test(n)) { const c = catByCode(state, code); if (c) return c.id; }
   const c = catByCode(state, dir === 'in' ? 'riv' : 'var');
@@ -493,14 +494,14 @@ export function prepareAppImport(state, parsed) {
     const base = `app|${row.date}|${row.amount}|${row.oldCat}|${row.oldAcc}|${row.desc}`;
     seen[base] = (seen[base] || 0) + 1;
     const id = 'imp-' + hash(base + '|' + seen[base]);
-    if (state.transactions.find(t => t.id === id)) dups++; else fresh.push({ id, row });
+    if (live(state.transactions).find(t => t.id === id)) dups++; else fresh.push({ id, row });
   }
   const freshTr = [];
   for (const tr of parsed.transfers || []) {
     const base = `appgir|${tr.date}|${tr.amount}|${tr.from}|${tr.to}|${tr.comment}`;
     seen[base] = (seen[base] || 0) + 1;
     const id = 'imp-' + hash(base + '|' + seen[base]);
-    if (state.transactions.find(t => t.id === id)) dups++; else freshTr.push({ id, tr });
+    if (live(state.transactions).find(t => t.id === id)) dups++; else freshTr.push({ id, tr });
   }
   return { fresh, freshTr, duplicates: dups };
 }

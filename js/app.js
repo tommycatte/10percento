@@ -396,7 +396,7 @@ function viewAltro() {
     ${it('profilo', '👤', 'Dati personali', esc(prefs().name || 'Nome per il rendiconto'))}
     ${it('drive', '☁︎', 'Google Drive e copie di sicurezza', clientId() ? (Drive.hasToken() ? 'Collegato' : 'Da collegare') : 'Non configurato')}
   </div>
-  <p class="small muted" style="text-align:center">10% · versione 1.3 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
+  <p class="small muted" style="text-align:center">10% · versione 1.3.1 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
 }
 
 function viewProfilo() {
