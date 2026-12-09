@@ -299,12 +299,14 @@ export function rendicontoAmount(state, tx) {
   return sign * tx.amount;
 }
 
-export function rendiconto(state, year) {
+// accs: insieme dei conti da considerare (null = tutti)
+export function rendiconto(state, year, accs = null) {
   const totals = {};
   for (const v of voci(state)) totals[v.id] = 0;
   const y = String(year);
   for (const tx of state.transactions) {
     if (!tx.date || tx.date.slice(0, 4) !== y) continue;
+    if (accs && !accs.has(tx.accountId)) continue;
     const amt = rendicontoAmount(state, tx);
     if (!amt) continue;
     const v = voceOf(state, tx.categoryId);
@@ -328,9 +330,10 @@ export function setBudget(state, year, voceId, amount) {
 }
 
 // Saldi per "fondo" (Banca, Cassa, Economato, Altri conti, Carta) a una data
-export function fondi(state, untilDate) {
+export function fondi(state, untilDate, accs = null) {
   const out = { Banca: 0, Cassa: 0, Economato: 0, 'Altri conti': 0, Carta: 0 };
   for (const a of live(state.accounts)) {
+    if (accs && !accs.has(a.id)) continue;
     const f = ACCOUNT_KINDS[a.kind]?.fondo || 'Altri conti';
     out[f] = round2(out[f] + balance(state, a.id, untilDate));
   }
@@ -343,11 +346,11 @@ export function noteFor(state, year) {
 }
 
 // Calcolo della Nota al rendiconto (stessa logica del foglio Excel, corretta)
-export function nota(state, year) {
+export function nota(state, year, accs = null) {
   const n = noteFor(state, year).f || {};
   const num = k => Number(n[k]) || 0;
-  const start = fondi(state, `${year - 1}-12-31`);
-  const end = fondi(state, `${year}-12-31`);
+  const start = fondi(state, `${year - 1}-12-31`, accs);
+  const end = fondi(state, `${year}-12-31`, accs);
   const fondoAuto = { b: num('faB'), c: num('faC'), d: num('faD') };
   const fondoSol = { b: num('fsB'), c: num('fsC'), d: num('fsD') };
   fondoAuto.e = round2(fondoAuto.b + fondoAuto.c - fondoAuto.d);
@@ -364,7 +367,7 @@ export function nota(state, year) {
   const liquido = round2(A.banca.c + A.economato.c + A.cassa.c + A.altri.c);
   const totale = round2(liquido + fondoAuto.e + fondoSol.e + crediti.c - debiti.c);
   const iniziale = round2(A.banca.b + A.economato.b + A.cassa.b + A.altri.b + fondoAuto.b + fondoSol.b + crediti.b - debiti.b);
-  const r = rendiconto(state, year);
+  const r = rendiconto(state, year, accs);
   const personaliAltri = num('d49');
   return {
     A, fondoAuto, fondoSol, crediti, debiti, liquido, totale, iniziale,

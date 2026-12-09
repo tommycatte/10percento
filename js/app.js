@@ -295,14 +295,36 @@ function years() {
   for (const t of live(S.transactions)) ys.add(Number(t.date.slice(0, 4)));
   return [...ys].filter(Boolean).sort();
 }
+// conti esclusi dal rendiconto (salvati su questo dispositivo; i conti nuovi sono inclusi)
+function rExcluded() {
+  if (!ui.rexcl) { try { ui.rexcl = new Set(JSON.parse(localStorage.getItem('10p-rexcl') || '[]')); } catch { ui.rexcl = new Set(); } }
+  return ui.rexcl;
+}
+function rAccs() {
+  const ex = rExcluded();
+  const all = live(S.accounts);
+  if (!all.some(a => ex.has(a.id))) return null;
+  return new Set(all.filter(a => !ex.has(a.id)).map(a => a.id));
+}
+function accChips() {
+  const ex = rExcluded();
+  const list = live(S.accounts).filter(a => !a.archived || !ex.has(a.id)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const allOn = !list.some(a => ex.has(a.id));
+  return `<div class="chips noprint" style="flex-wrap:wrap;margin-bottom:6px"><button class="${allOn ? 'on' : ''}" data-a="raccAll">Tutti i conti</button>${list.map(a =>
+    `<button class="${ex.has(a.id) ? '' : 'on'}" data-a="racc" data-id="${a.id}">${ex.has(a.id) ? '' : '✓ '}${esc(a.name)}</button>`).join('')}</div>`;
+}
+
 function viewRendiconto() {
   const year = ui.year || Math.max(prefs().startYear, Number(todayStr().slice(0, 4)));
   ui.year = year;
   const tab = (v, l) => `<button class="${ui.rtab === v ? 'on' : ''}" data-a="rtab" data-v="${v}">${l}</button>`;
-  const pend = pendingTx().filter(t => t.date.startsWith(String(year))).length;
+  const sel = rAccs();
+  const pend = pendingTx().filter(t => t.date.startsWith(String(year)) && (!sel || sel.has(t.accountId) || sel.has(t.toAccountId))).length;
   let html = `<div class="row between noprint" style="margin-bottom:10px"><select class="i" style="width:auto" data-on="year">${years().map(y => `<option ${y === year ? 'selected' : ''}>${y}</option>`).join('')}</select>
     <button class="btn small" data-a="export">Excel per l'economo</button></div>
     <p class="small muted noprint" style="margin:-4px 2px 10px">Il file contiene il rendiconto ${year} e il preventivo ${year + 1}.</p>
+    ${ui.rtab !== 'prev' ? accChips() : ''}
+    ${ui.rtab !== 'prev' && rAccs() ? `<div class="warn-box small noprint">Stai vedendo solo alcuni conti: anche il file Excel conterrà solo questi.${ui.rtab === 'nota' ? ' I giroconti con i conti esclusi cambiano i saldi ma non il rendiconto, quindi la verifica del patrimonio può non tornare.' : ''}</div>` : ''}
     <div class="seg noprint">${tab('rend', 'Rendiconto')}${tab('prev', 'Preventivo')}${tab('nota', 'Nota')}</div>
     ${pend ? `<div class="warn-box noprint">Ci sono <b>${pend}</b> movimenti del ${year} da confermare: non sono ancora inclusi. <button class="btn ghost small" data-a="go" data-v="inbox">Vai</button></div>` : ''}`;
   if (ui.rtab === 'prev') html += viewPreventivo(year);
@@ -311,7 +333,7 @@ function viewRendiconto() {
   return html;
 }
 function viewRendTable(year) {
-  const R = M.rendiconto(S, year);
+  const R = M.rendiconto(S, year, rAccs());
   const vs = M.voci(S).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   const hasB = vs.some(v => M.budgetFor(S, year, v.id));
   const block = sec => {
@@ -343,7 +365,7 @@ function viewPreventivo(year) {
     <div class="card hero"><h2>Avanzo previsto</h2><div class="big">${money(te - tu)}</div></div>`;
 }
 function viewNota(year) {
-  const N = M.nota(S, year);
+  const N = M.nota(S, year, rAccs());
   const f = M.noteFor(S, year).f || {};
   const inp = (k, ph = '0') => `<input class="i num" inputmode="decimal" data-a="notaNum" data-k="${k}" value="${f[k] != null && f[k] !== '' ? String(f[k]).replace('.', ',') : ''}" placeholder="${ph}">`;
   const txt = (k, ph = '') => `<input class="i" data-a="notaTxt" data-k="${k}" value="${esc(f[k] || '')}" placeholder="${esc(ph)}">`;
@@ -399,7 +421,7 @@ function viewAltro() {
     ${it('profilo', '👤', 'Dati personali', esc(prefs().name || 'Nome per il rendiconto'))}
     ${it('drive', '☁︎', 'Google Drive e copie di sicurezza', clientId() ? (Drive.hasToken() ? 'Collegato' : 'Da collegare') : 'Non configurato')}
   </div>
-  <p class="small muted" style="text-align:center">10% · versione 1.4 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
+  <p class="small muted" style="text-align:center">10% · versione 1.5 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
 }
 
 function viewProfilo() {
@@ -512,7 +534,7 @@ function viewConti() {
   const p = prefs();
   const all = live(S.accounts).sort((a, b) => (a.archived - b.archived) || ((a.order ?? 0) - (b.order ?? 0)));
   return `<div class="list">${all.map(a => `<button class="item" data-a="openAcc" data-id="${a.id}"><span class="ic">${{ banca: '🏦', cassa: '💶', carta: '💳', altri: '📲', economato: '📒' }[a.kind] || '💼'}</span>
-    <span class="tx"><div class="t">${esc(a.name)} ${a.archived ? '<span class="badge grey">archiviato</span>' : ''}</div><div class="s">${esc(ACCOUNT_KINDS[a.kind]?.label || '')} · saldo al 1/1/${p.startYear}: ${money(a.opening)}</div></span>
+    <span class="tx"><div class="t">${esc(a.name)} ${defaultAccount()?.id === a.id ? '<span class="badge grey">predefinito</span>' : ''} ${a.archived ? '<span class="badge grey">archiviato</span>' : ''}</div><div class="s">${esc(ACCOUNT_KINDS[a.kind]?.label || '')} · saldo al 1/1/${p.startYear}: ${money(a.opening)}</div></span>
     <span class="amt">${money(M.balance(S, a.id, todayStr()))}</span></button>`).join('')}</div>
     <button class="btn block" data-a="openAcc">+ Nuovo conto o carta</button>
     <p class="small muted">Le carte di credito e i conti come PayPal o Satispay si ricaricano dal conto in banca: quegli addebiti sono <b>giroconti</b>, non spese. Le spese vere si vedono importando l'estratto della carta.</p>`;
@@ -582,10 +604,15 @@ function viewOnboarding() {
 
 // ---------------- editor movimento ----------------
 let ed = null;
+function defaultAccount() {
+  const d = byId(S.accounts, prefs().defaultAccountId);
+  if (d && !d.archived) return d;
+  return accounts().find(a => a.kind === 'cassa') || accounts()[0];
+}
 function openTxEditor(tx) {
   const isNew = !tx;
   ed = tx ? JSON.parse(JSON.stringify(tx)) : {
-    id: uid(), type: 'uscita', amount: 0, date: todayStr(), accountId: (accounts().find(a => a.kind === 'cassa') || accounts()[0])?.id,
+    id: uid(), type: 'uscita', amount: 0, date: todayStr(), accountId: defaultAccount()?.id,
     categoryId: null, toAccountId: null, note: '', status: 'ok', source: { kind: 'manual' },
   };
   ed._new = isNew;
@@ -755,6 +782,7 @@ function openAccEditor(a) {
     <label class="f"><span>Tipo</span><select class="i" data-k="kind">${Object.entries(ACCOUNT_KINDS).map(([k, v]) => `<option value="${k}" ${a.kind === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
     <label class="f"><span>Saldo al 1° gennaio ${prefs().startYear}</span><input class="i num" inputmode="decimal" data-k="opening" value="${a.opening ? String(a.opening).replace('.', ',') : ''}" placeholder="0,00"></label>
     <p class="small muted" style="margin-top:-6px">Per una carta di credito: quanto dovevi ancora pagare, con il segno meno (es. −120,50).</p>
+    <label class="check"><input type="checkbox" data-def ${(!isNew && defaultAccount()?.id === a.id) ? 'checked' : ''}><span>Conto predefinito: proposto quando inserisci un movimento</span></label>
     <button class="btn block" data-a="accSave">Salva</button>
     ${!isNew ? `<div class="btns" style="justify-content:flex-end;margin-top:8px"><button class="btn danger small" data-a="accDel">${used ? (a.archived ? 'Riattiva' : 'Archivia') : 'Elimina'}</button></div>` : ''}`, s => {
     const read = () => s.querySelectorAll('[data-k]').forEach(el => { a[el.dataset.k] = el.value; });
@@ -762,7 +790,12 @@ function openAccEditor(a) {
       read();
       if (!a.name.trim()) return toast('Scrivi il nome del conto');
       a.opening = round2(parseAmount(a.opening) || 0);
-      upsert(S, 'accounts', a); closeSheet(); commit();
+      upsert(S, 'accounts', a);
+      const def = s.querySelector('[data-def]').checked;
+      const p = prefs();
+      if (def && p.defaultAccountId !== a.id) upsert(S, 'prefs', { ...p, defaultAccountId: a.id });
+      else if (!def && p.defaultAccountId === a.id) upsert(S, 'prefs', { ...p, defaultAccountId: null });
+      closeSheet(); commit();
     };
     s.querySelector('[data-a=accDel]')?.addEventListener('click', () => {
       if (used) { const x = byId(S.accounts, a.id); x.archived = !x.archived; x.updatedAt = M.now(); }
@@ -906,12 +939,21 @@ const actions = {
     t.importAccountId = fixed; t.importDir = dir; t.updatedAt = M.now();
     ui.keepScroll = true; commit();
   },
+  racc: el => {
+    const ex = rExcluded(); const id = el.dataset.id;
+    if (ex.has(id)) ex.delete(id); else {
+      if (live(S.accounts).filter(a => !ex.has(a.id)).length <= 1) return toast('Lascia almeno un conto selezionato');
+      ex.add(id);
+    }
+    localStorage.setItem('10p-rexcl', JSON.stringify([...ex])); ui.keepScroll = true; render();
+  },
+  raccAll: () => { ui.rexcl = new Set(); localStorage.setItem('10p-rexcl', '[]'); ui.keepScroll = true; render(); },
   rtab: el => { ui.rtab = el.dataset.v; render(); },
   export: async () => {
     try {
       toast('Preparo il file Excel…');
       const hasNext = M.voci(S).some(v => M.budgetFor(S, ui.year + 1, v.id));
-      const { buffer, fileName } = await exportXlsx(S, ui.year);
+      const { buffer, fileName } = await exportXlsx(S, ui.year, rAccs());
       if (!hasNext) setTimeout(() => toast(`Il preventivo ${ui.year + 1} è vuoto: puoi compilarlo scegliendo il ${ui.year + 1} → Preventivo.`), 1200);
       download(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName);
     } catch (e) { toast('Esportazione non riuscita: ' + e.message); }

@@ -10,7 +10,7 @@ const box = { top: thin, left: thin, bottom: thin, right: thin };
 
 function itDate(iso) { const [y, m, d] = iso.split('-'); return `${d}.${m}.${y}`; }
 
-export async function buildWorkbook(state, year) {
+export async function buildWorkbook(state, year, accs = null) {
   const ExcelJS = await loadExcelJS();
   const wb = new ExcelJS.Workbook();
   wb.creator = '10%';
@@ -32,6 +32,7 @@ export async function buildWorkbook(state, year) {
   lg.getRow(3).eachCell(c => { c.fill = GREY; c.border = box; });
   const txs = live(state.transactions)
     .filter(t => t.status === 'ok' && t.date && t.date.slice(0, 4) === String(year))
+    .filter(t => !accs || accs.has(t.accountId) || (t.type === 'giroconto' && accs.has(t.toAccountId)))
     .sort((a, b) => a.date.localeCompare(b.date));
   const accName = id => (state.accounts.find(a => a.id === id) || {}).name || '?';
   const accFondo = id => ACCOUNT_KINDS[(state.accounts.find(a => a.id === id) || {}).kind]?.fondo || 'Altri conti';
@@ -41,7 +42,7 @@ export async function buildWorkbook(state, year) {
     const det = [t.note, t.bankText].filter(Boolean).join(' — ').slice(0, 200);
     if (t.type === 'giroconto') {
       for (const [acc, sign] of [[t.accountId, -1], [t.toAccountId, 1]]) {
-        if (!acc) continue;
+        if (!acc || (accs && !accs.has(acc))) continue;
         lg.getRow(r).values = [new Date(t.date + 'T12:00:00'), null, 'gir', 'Giroconto: ' + accName(t.accountId) + ' → ' + accName(t.toAccountId) + (det ? ' — ' + det : ''), accFondo(acc), sign * t.amount, accName(acc), 'Giroconto'];
         sumByFondo[accFondo(acc)] = round2((sumByFondo[accFondo(acc)] || 0) + sign * t.amount);
         r++;
@@ -65,11 +66,13 @@ export async function buildWorkbook(state, year) {
   const sumifFondo = f => `SUMIFS(${RNG('F')},${RNG('E')},"${f}")`;
 
   // ---------- Rendiconto e Preventivo (stessa impaginazione) ----------
-  const rend = rendiconto(state, year);
+  const rend = rendiconto(state, year, accs);
+  const accLabel = accs ? live(state.accounts).filter(a => accs.has(a.id)).map(a => a.name).join(', ') : 'tutti';
   function layoutSheet(ws, title, valueFor, formulaFor) {
     ws.columns = [{ width: 7 }, { width: 44 }, { width: 14 }, { width: 3 }, { width: 7 }, { width: 46 }, { width: 14 }];
     ws.getCell('A1').value = title; ws.getCell('A1').font = { bold: true, size: 13 };
     ws.getCell('A3').value = 'Cognome e Nome:'; ws.getCell('C3').value = name; ws.getCell('C3').font = { bold: true };
+    if (accs && title.startsWith('Rendiconto')) { ws.getCell('E3').value = 'Conti inclusi: ' + accLabel; ws.getCell('E3').font = { italic: true }; }
     const vs = voci(state).filter(v => !v.archived || rend.totals[v.id] || budgetFor(state, year + 1, v.id)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     const put = (side, startRow, blocks) => {
       const [cc, nc, vc] = side === 'L' ? ['A', 'B', 'C'] : ['E', 'F', 'G'];
@@ -112,7 +115,7 @@ export async function buildWorkbook(state, year) {
   layoutSheet(wsP, `Preventivo in Euro dal 01.01.${year + 1} al 31.12.${year + 1}`, v => budgetFor(state, year + 1, v.id) || 0, null);
 
   // ---------- Nota al rendiconto ----------
-  const N = nota(state, year);
+  const N = nota(state, year, accs);
   const nf = noteFor(state, year).f || {};
   const ws = wb.addWorksheet('Nota al rendiconto');
   ws.columns = [{ width: 58 }, { width: 18 }, { width: 18 }, { width: 18 }, { width: 18 }];
@@ -128,6 +131,7 @@ export async function buildWorkbook(state, year) {
   const F = (formula, result) => ({ formula, result });
   set('A1', `Note al rendiconto annuale consuntivo dal 01.01.${year} al 31.12.${year}`, { bold: true });
   set('A3', 'Cognome e Nome:'); set('B3', name, { bold: true });
+  if (accs) set('D3', 'Conti inclusi: ' + accLabel);
   set('A5', 'Tutti i valori si intendono in Euro. Le caselle in azzurro sono da compilare, il resto si compila automaticamente.', { wrap: true });
   set('A7', 'Quadro A: situazione dei conti', { bold: true });
   set('A9', 'Situazione patrimoniale*', { bold: true, border: true });
@@ -213,10 +217,11 @@ export async function buildWorkbook(state, year) {
   return wb;
 }
 
-export async function exportXlsx(state, year) {
-  const wb = await buildWorkbook(state, year);
+export async function exportXlsx(state, year, accs = null) {
+  const wb = await buildWorkbook(state, year, accs);
   const buf = await wb.xlsx.writeBuffer();
   const p = prefs(state);
   const who = (p.name || 'rendiconto').replace(/[^\p{L}\d ._-]/gu, '').trim().replace(/\s+/g, '_');
-  return { buffer: buf, fileName: `Rendiconto_${year}_Preventivo_${year + 1}_${who}.xlsx` };
+  const part = accs ? '_' + live(state.accounts).filter(a => accs.has(a.id)).map(a => a.name.replace(/[^\p{L}\d]/gu, '')).join('-').slice(0, 40) : '';
+  return { buffer: buf, fileName: `Rendiconto_${year}_Preventivo_${year + 1}_${who}${part}.xlsx` };
 }
