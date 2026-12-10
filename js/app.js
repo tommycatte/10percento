@@ -75,15 +75,15 @@ function accOptions(selected, { exclude, allowEmpty, label = '— scegli il cont
 
 // ---------------- avvisi ----------------
 let toastTimer;
-function toast(msg, undo) {
+function toast(msg, undo, label = 'Annulla', ms) {
   document.querySelector('.toast')?.remove();
   const t = document.createElement('div');
   t.className = 'toast';
-  t.innerHTML = `<span>${esc(msg)}</span>${undo ? '<button>Annulla</button>' : ''}`;
+  t.innerHTML = `<span>${esc(msg)}</span>${undo ? `<button>${esc(label)}</button>` : ''}`;
   if (undo) t.querySelector('button').onclick = () => { undo(); t.remove(); };
   document.body.appendChild(t);
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.remove(), undo ? 6000 : 3500);
+  toastTimer = setTimeout(() => t.remove(), ms || (undo ? 6000 : 3500));
 }
 
 // ---------------- foglio modale ----------------
@@ -421,7 +421,7 @@ function viewAltro() {
     ${it('profilo', '👤', 'Dati personali', esc(prefs().name || 'Nome per il rendiconto'))}
     ${it('drive', '☁︎', 'Google Drive e copie di sicurezza', clientId() ? (Drive.hasToken() ? 'Collegato' : 'Da collegare') : 'Non configurato')}
   </div>
-  <p class="small muted" style="text-align:center">10% · versione 1.5 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
+  <p class="small muted" style="text-align:center">10% · versione 1.6 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
 }
 
 function viewProfilo() {
@@ -1156,7 +1156,14 @@ document.addEventListener('visibilitychange', () => {
   ui.sync = clientId() ? (Drive.hasToken() ? 'ok' : (localStorage.getItem('10p-drive-ok') ? 'need' : 'off')) : 'off';
   render();
   if (Drive.hasToken()) sync(false);
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register('sw.js').then(reg => reg.update().catch(() => {})).catch(() => {});
+    // una nuova versione è stata scaricata: si usa riaprendo l'app (o subito, toccando Aggiorna)
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController) toast('È disponibile una nuova versione di 10%.', () => location.reload(), 'Aggiorna', 15000);
+    });
+  }
 })();
 
 // per i test
