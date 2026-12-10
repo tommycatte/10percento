@@ -3,5 +3,5 @@
 window.APP_CONFIG = {
   googleClientId: '1017524495222-pvq2po3vt6t71sbdie46cmjvfbgd4anc.apps.googleusercontent.com',
   // Indirizzo del servizio di accesso su Cloudflare (sincronizzazione automatica). Vuoto = accesso da riconfermare ogni ora.
-  authServer: '',
+  authServer: 'https://10percento-auth.tommi-catellani.workers.dev',
 };
