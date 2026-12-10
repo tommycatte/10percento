@@ -32,7 +32,7 @@ let saveTimer = null, syncTimer = null;
 function persist() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => idbSet('state', S).catch(e => toast('Errore nel salvataggio: ' + e.message)), 150);
-  if (Drive.hasToken()) { clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(false), 4000); }
+  if (Drive.isLinked()) { clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(false), 4000); }
 }
 function commit() { persist(); render(); }
 
@@ -419,9 +419,9 @@ function viewAltro() {
     ${it('conti', '🏦', 'Conti e carte', accounts().length + ' conti')}
     ${it('categorie', '🏷️', 'Categorie', 'Le voci del rendiconto e le tue sottocategorie')}
     ${it('profilo', '👤', 'Dati personali', esc(prefs().name || 'Nome per il rendiconto'))}
-    ${it('drive', '☁︎', 'Google Drive e copie di sicurezza', clientId() ? (Drive.hasToken() ? 'Collegato' : 'Da collegare') : 'Non configurato')}
+    ${it('drive', '☁︎', 'Google Drive e copie di sicurezza', clientId() ? (Drive.isLinked() ? 'Collegato' : 'Da collegare') : 'Non configurato')}
   </div>
-  <p class="small muted" style="text-align:center">10% · versione 1.6 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
+  <p class="small muted" style="text-align:center">10% · versione 1.7 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
 }
 
 function viewProfilo() {
@@ -563,11 +563,13 @@ function viewDrive() {
       <label class="f"><span>Client ID</span><input class="i" data-on="clientId" placeholder="…apps.googleusercontent.com"></label></div>`;
   } else {
     html += `<div class="card"><h2>Sincronizzazione</h2>
-      <p style="margin-top:0">${Drive.hasToken() ? '✓ Collegato a Google Drive' + (ui.driveUser ? ' (' + esc(ui.driveUser) + ')' : '') : 'Non collegato in questo momento.'}<br>
+      <p style="margin-top:0">${Drive.isLinked() ? '✓ Collegato a Google Drive' + (ui.driveUser ? ' (' + esc(ui.driveUser) + ')' : '') : 'Non collegato in questo momento.'}<br>
       <span class="small muted">${last ? 'Ultima sincronizzazione: ' + new Date(Number(last)).toLocaleString('it-IT') : 'Mai sincronizzato su questo dispositivo.'}</span></p>
       ${ui.sync === 'err' ? `<div class="warn-box small">${esc(ui.syncMsg)}</div>` : ''}
-      <div class="btns"><button class="btn" data-a="syncNow">${Drive.hasToken() ? 'Sincronizza ora' : 'Collega e sincronizza'}</button>${Drive.hasToken() ? '<button class="btn sec" data-a="driveOff">Scollega</button>' : ''}</div>
-      <p class="small muted">I dati si salvano in una cartella privata dell'app nel tuo Drive: 10% non vede gli altri tuoi file. Google chiede di riconfermare l'accesso circa ogni ora: se l'icona ☁︎ diventa arancione, toccala.</p></div>
+      <div class="btns"><button class="btn" data-a="syncNow">${Drive.isLinked() ? 'Sincronizza ora' : 'Collega e sincronizza'}</button>${Drive.isLinked() ? '<button class="btn sec" data-a="driveOff">Scollega</button>' : ''}</div>
+      <p class="small muted">I dati si salvano in una cartella privata dell'app nel tuo Drive: 10% non vede gli altri tuoi file. ${Drive.autoMode()
+        ? "Dopo il primo collegamento la sincronizzazione è automatica: all'apertura, dopo ogni modifica e ogni 5 minuti."
+        : "Google chiede di riconfermare l'accesso circa ogni ora: se l'icona ☁︎ diventa arancione, toccala."}</p></div>
       <div class="card"><h2>Copie settimanali su Drive</h2><p class="small" style="margin-top:0">Ogni settimana 10% salva una copia datata (si tengono le ultime 12).</p>
       <button class="btn sec small" data-a="listBackups">Mostra le copie</button><div id="bk"></div></div>`;
   }
@@ -870,7 +872,7 @@ async function sync(interactive) {
   const cid = clientId();
   if (!cid || syncing) return;
   try {
-    if (!Drive.hasToken()) {
+    if (!Drive.isLinked()) {
       if (!interactive) { ui.sync = localStorage.getItem('10p-drive-ok') ? 'need' : 'off'; render(); return; }
       await Drive.connect(cid, { first: !localStorage.getItem('10p-drive-ok') });
       localStorage.setItem('10p-drive-ok', '1');
@@ -887,6 +889,7 @@ async function sync(interactive) {
     ui.sync = 'ok';
   } catch (e) {
     ui.sync = e.needAuth ? 'need' : 'err'; ui.syncMsg = e.message;
+    if (e.needAuth) localStorage.setItem('10p-drive-ok', '1');
     if (interactive && !e.needAuth) toast(e.message);
   } finally {
     syncing = false; ui.keepScroll = true; render();
@@ -996,11 +999,11 @@ const actions = {
   openAcc: el => openAccEditor(el.dataset.id ? byId(S.accounts, el.dataset.id) : null),
   editCat: el => openCatEditor(el.dataset.id ? S.categories.find(c => c.id === el.dataset.id) : null),
   syncNow: () => { if (!clientId()) { ui.view = 'drive'; render(); return; } sync(true); },
-  driveOff: () => { Drive.disconnect(); localStorage.removeItem('10p-drive-ok'); ui.sync = 'off'; render(); },
+  driveOff: async () => { await Drive.disconnect(); localStorage.removeItem('10p-drive-ok'); ui.sync = 'off'; render(); toast('Google Drive scollegato da questo dispositivo'); },
   listBackups: async () => {
     const box = document.getElementById('bk');
     try {
-      if (!Drive.hasToken()) await Drive.connect(clientId());
+      if (!Drive.isLinked()) await Drive.connect(clientId());
       const list = await Drive.backupsList();
       box.innerHTML = list.length ? `<div class="list" style="margin-top:10px">${list.map(f => `<div class="item" style="cursor:default"><span class="tx"><div class="t">${esc(f.name.replace('backup-', '').replace('.json', ''))}</div></span><button class="btn sec small" data-a="restoreBk" data-id="${f.id}">Ripristina</button></div>`).join('')}</div>` : '<p class="small muted">Ancora nessuna copia.</p>';
     } catch (e) { box.innerHTML = `<p class="small out">${esc(e.message)}</p>`; }
@@ -1139,7 +1142,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && S) {
     const n = M.runRecurrings(S);
     if (n) commit();
-    if (Drive.hasToken()) sync(false);
+    if (Drive.isLinked()) sync(false);
   }
 });
 
@@ -1153,9 +1156,12 @@ document.addEventListener('visibilitychange', () => {
     if (M.runRecurrings(S)) persist();
   }
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-  ui.sync = clientId() ? (Drive.hasToken() ? 'ok' : (localStorage.getItem('10p-drive-ok') ? 'need' : 'off')) : 'off';
+  ui.sync = clientId() ? (Drive.isLinked() ? 'ok' : (localStorage.getItem('10p-drive-ok') ? 'need' : 'off')) : 'off';
   render();
-  if (Drive.hasToken()) sync(false);
+  if (Drive.isLinked()) sync(false);
+  // sincronizzazione periodica mentre l'app è aperta
+  setInterval(() => { if (document.visibilityState === 'visible' && Drive.isLinked() && navigator.onLine !== false) sync(false); }, 5 * 60 * 1000);
+  window.addEventListener('online', () => { if (Drive.isLinked()) sync(false); });
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     const hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('sw.js').then(reg => reg.update().catch(() => {})).catch(() => {});

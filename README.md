@@ -51,3 +51,13 @@ Finché il progetto Google è *in test*, Drive funziona solo per gli utenti aggi
 ### Aggiornare l'app
 
 Carica di nuovo i file modificati su GitHub (stessa procedura del punto 1.3). Gli utenti ricevono l'aggiornamento alla successiva apertura con connessione.
+
+### 5. Sincronizzazione automatica (servizio su Cloudflare)
+
+Senza un piccolo servizio, Google concede a un'app solo browser un accesso di circa un'ora. Il file `cloudflare/worker.js` (fuori da questa cartella) è un servizio gratuito su Cloudflare Workers che custodisce, cifrata sul dispositivo dell'utente, la chiave di rinnovo e procura un nuovo accesso quando serve. Non salva dati.
+
+1. Google Cloud → Google Auth Platform → **Client** → `10% web` → copia (o aggiungi) il **client secret**.
+2. Google Auth Platform → **Pubblico** → **Pubblica app** (in prova la chiave di rinnovo scade dopo 7 giorni).
+3. Cloudflare → Workers & Pages → crea un Worker `10percento-auth`, incolla `worker.js`, Deploy.
+4. Nel Worker, Settings → Variables and Secrets: `GOOGLE_CLIENT_ID` (testo), `GOOGLE_CLIENT_SECRET` (segreto), `ENC_KEY` (segreto, una frase lunga a caso), `ALLOWED_ORIGINS` (testo: `https://tommycatte.github.io`).
+5. In `config.js` metti l'indirizzo del Worker in `authServer`.

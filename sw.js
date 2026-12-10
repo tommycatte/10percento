@@ -1,7 +1,7 @@
 // 10% — funzionamento senza rete
 // Strategia: l'app si apre sempre dalla copia salvata sul dispositivo (subito, anche offline);
 // se c'è connessione, in sottofondo scarica la versione più recente per l'apertura successiva.
-const VERSION = '10p-v1.6.0';
+const VERSION = '10p-v1.7.0';
 const SHELL = [
   './', 'index.html', 'style.css', 'config.js', 'manifest.webmanifest',
   'js/app.js', 'js/model.js', 'js/importers.js', 'js/excel.js', 'js/drive.js',
