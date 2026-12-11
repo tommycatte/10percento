@@ -1,1176 +1,250 @@
-// 10% — interfaccia
-import * as M from './model.js';
-import * as I from './importers.js';
-import * as Drive from './drive.js';
-import { exportXlsx } from './excel.js';
-
-const { SECTIONS, ACCOUNT_KINDS, FREQS, live, byId, upsert, remove, uid, round2, todayStr, parseAmount } = M;
-
-// ---------------- archivio sul dispositivo (IndexedDB) ----------------
-const DB_NAME = '10percento';
-function idb() {
-  return new Promise((res, rej) => {
-    const r = indexedDB.open(DB_NAME, 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('kv');
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
-}
-async function idbGet(key) {
-  const db = await idb();
-  return new Promise((res, rej) => { const t = db.transaction('kv').objectStore('kv').get(key); t.onsuccess = () => res(t.result); t.onerror = () => rej(t.error); });
-}
-async function idbSet(key, val) {
-  const db = await idb();
-  return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(val, key); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
-}
-
-let S = null; // stato
-const ui = { view: 'home', month: todayStr().slice(0, 7), ftype: 'all', facc: '', fq: '', fcat: null, fyear: null, year: null, rtab: 'rend', sync: 'off', syncMsg: '' };
-let saveTimer = null, syncTimer = null;
-
-function persist() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => idbSet('state', S).catch(e => toast('Errore nel salvataggio: ' + e.message)), 150);
-  if (Drive.isLinked()) { clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(false), 4000); }
-}
-function commit() { persist(); render(); }
-
-// ---------------- formati ----------------
-const eur = new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR', useGrouping: 'always' });
-const money = n => eur.format(n || 0);
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const monthName = ym => new Date(ym + '-15T12:00:00').toLocaleDateString('it-IT', { month: 'long', year: 'numeric' });
-const dayName = d => new Date(d + 'T12:00:00').toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' });
-const shortDate = d => d ? new Date(d + 'T12:00:00').toLocaleDateString('it-IT', { day: 'numeric', month: 'short' }) : '';
-const prefs = () => M.prefs(S);
-const accounts = () => live(S.accounts).filter(a => !a.archived).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-const acc = id => S.accounts.find(a => a.id === id);
-const cat = id => S.categories.find(c => c.id === id);
-const clientId = () => localStorage.getItem('10p-client-id') || (window.APP_CONFIG && window.APP_CONFIG.googleClientId) || '';
-const pendingTx = () => live(S.transactions).filter(t => t.status === 'pending');
-
-function catsFor(type) {
-  const incomeWanted = type === 'entrata';
-  return M.pickable(S).filter(c => SECTIONS[(M.voceOf(S, c.id) || c).section].income === incomeWanted)
-    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-}
-function catOptions(type, selected) {
-  const list = M.pickable(S);
-  const sel = cat(selected);
-  if (sel && !list.includes(sel)) list.push(sel);
-  const incomeWanted = type === 'entrata';
-  const inc = c => SECTIONS[(M.voceOf(S, c.id) || c).section].income;
-  const opt = c => `<option value="${c.id}" ${c.id === selected ? 'selected' : ''}>${esc(c.icon || '')} ${esc(c.name)}</option>`;
-  const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
-  const main = list.filter(c => inc(c) === incomeWanted).sort(byOrder);
-  const other = list.filter(c => inc(c) !== incomeWanted).sort(byOrder);
-  return `<option value="">— scegli la categoria —</option><optgroup label="${incomeWanted ? 'Entrate' : 'Uscite'}">${main.map(opt).join('')}</optgroup>
-    <optgroup label="${incomeWanted ? 'Uscite (per un rimborso)' : 'Entrate (per una restituzione)'}">${other.map(opt).join('')}</optgroup>`;
-}
-function accOptions(selected, { exclude, allowEmpty, label = '— scegli il conto —' } = {}) {
-  return (allowEmpty ? `<option value="">${label}</option>` : '') + accounts().filter(a => a.id !== exclude)
-    .map(a => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
-}
-
-// ---------------- avvisi ----------------
-let toastTimer;
-function toast(msg, undo, label = 'Annulla', ms) {
-  document.querySelector('.toast')?.remove();
-  const t = document.createElement('div');
-  t.className = 'toast';
-  t.innerHTML = `<span>${esc(msg)}</span>${undo ? `<button>${esc(label)}</button>` : ''}`;
-  if (undo) t.querySelector('button').onclick = () => { undo(); t.remove(); };
-  document.body.appendChild(t);
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.remove(), ms || (undo ? 6000 : 3500));
-}
-
-// ---------------- foglio modale ----------------
-function openSheet(html, onMount) {
-  closeSheet();
-  const back = document.createElement('div');
-  back.className = 'sheet-back';
-  back.innerHTML = `<div class="sheet" role="dialog"><div class="grab"></div>${html}</div>`;
-  back.addEventListener('click', e => { if (e.target === back) closeSheet(); });
-  document.body.appendChild(back);
-  document.body.style.overflow = 'hidden';
-  onMount && onMount(back.querySelector('.sheet'));
-}
-function closeSheet() {
-  document.querySelector('.sheet-back')?.remove();
-  document.body.style.overflow = '';
-}
-
-// ---------------- riga di un movimento ----------------
-function txTitle(t) {
-  if (t.type === 'giroconto') return 'Giroconto';
-  const c = cat(t.categoryId);
-  return c ? c.name : 'Da classificare';
-}
-function txIcon(t) {
-  if (t.type === 'giroconto') return '🔁';
-  return cat(t.categoryId)?.icon || (t.type === 'entrata' ? '➕' : '➖');
-}
-function txSub(t) {
-  const parts = [];
-  if (t.note) parts.push(t.note);
-  else if (t.bankText) parts.push(t.bankText.split(' — ')[0].replace(/\s+/g, ' ').slice(0, 60));
-  if (t.type === 'giroconto') parts.push(`${acc(t.accountId)?.name || '?'} → ${acc(t.toAccountId)?.name || '?'}`);
-  else parts.push(acc(t.accountId)?.name || '');
-  return parts.filter(Boolean).join(' · ');
-}
-function txRow(t, { showDate = true } = {}) {
-  const cls = t.type === 'entrata' ? 'in' : t.type === 'uscita' ? 'out' : 'muted';
-  const sign = t.type === 'entrata' ? '+' : t.type === 'uscita' ? '−' : '';
-  return `<button class="item" data-a="editTx" data-id="${t.id}">
-    <span class="ic">${txIcon(t)}</span>
-    <span class="tx"><div class="t">${esc(txTitle(t))} ${t.status === 'pending' ? '<span class="badge">da confermare</span>' : ''}${t.recurringId ? ' <span class="badge grey">ricorrente</span>' : ''}</div>
-    <div class="s">${esc(txSub(t))}</div></span>
-    <span class="amt ${cls}">${sign}${money(t.amount)}${showDate ? `<small>${shortDate(t.date)}</small>` : ''}</span>
-  </button>`;
-}
-
-// ---------------- render ----------------
-const root = () => document.getElementById('app');
-
-function render() {
-  if (!S || !live(S.prefs).length) { root().innerHTML = viewOnboarding(); return; }
-  const views = { home: viewHome, movimenti: viewMovimenti, inbox: viewInbox, rendiconto: viewRendiconto, altro: viewAltro,
-    ricorrenti: viewRicorrenti, importa: viewImporta, conti: viewConti, categorie: viewCategorie, drive: viewDrive, profilo: viewProfilo };
-  const v = views[ui.view] || viewHome;
-  const scroll = window.scrollY;
-  const keep = ui.keepScroll; ui.keepScroll = false;
-  root().innerHTML = topBar() + `<main>${v()}</main>` + navBar();
-  if (keep) window.scrollTo(0, scroll);
-}
-
-function topBar() {
-  const titles = { home: '10%', movimenti: 'Movimenti', inbox: 'Da confermare', rendiconto: 'Rendiconto', altro: 'Altro', ricorrenti: 'Ricorrenti',
-    importa: 'Importa movimenti', conti: 'Conti', categorie: 'Categorie', drive: 'Google Drive e copie', profilo: 'Dati personali' };
-  const sub = ['ricorrenti', 'importa', 'conti', 'categorie', 'drive', 'profilo'].includes(ui.view);
-  let syncBtn = '';
-  if (clientId()) {
-    const map = { ok: ['☁︎ ✓', 'sync-ok', 'Sincronizzato'], need: ['☁︎ Sincronizza', 'sync-need', 'Tocca per sincronizzare'], busy: ['☁︎ …', '', 'Sincronizzazione in corso'], err: ['☁︎ !', 'sync-err', ui.syncMsg], off: ['☁︎', 'sync-need', 'Collega Google Drive'] };
-    const [txt, cls, title] = map[ui.sync] || map.off;
-    syncBtn = `<button class="iconbtn ${cls}" data-a="syncNow" title="${esc(title)}">${txt}</button>`;
-  }
-  return `<div class="top">${sub ? `<button class="iconbtn" data-a="go" data-v="altro" aria-label="Indietro">‹</button>` : ''}
-    <h1>${titles[ui.view] || '10%'}</h1>${syncBtn}</div>`;
-}
-
-function navBar() {
-  const n = pendingTx().length;
-  const tab = (v, i, l) => `<button class="${ui.view === v || (v === 'altro' && ['ricorrenti', 'importa', 'conti', 'categorie', 'drive', 'profilo'].includes(ui.view)) ? 'on' : ''}" data-a="go" data-v="${v}"><span class="i">${i}</span>${l}${v === 'inbox' && n ? `<span class="dot">${n}</span>` : ''}</button>`;
-  const fab = ['home', 'movimenti'].includes(ui.view) ? `<button class="fab" data-a="newTx" aria-label="Nuovo movimento">+</button>` : '';
-  return `${fab}
-  <nav class="tabs"><div class="inner">${tab('home', '⌂', 'Home')}${tab('movimenti', '☰', 'Movimenti')}${tab('inbox', '✓', 'Conferma')}${tab('rendiconto', '▤', 'Rendiconto')}${tab('altro', '⋯', 'Altro')}</div></nav>`;
-}
-
-// ---------- Home ----------
-function viewHome() {
-  const today = todayStr();
-  const accs = accounts();
-  const bal = a => M.balance(S, a.id, today);
-  const disp = round2(accs.filter(a => a.kind !== 'carta').reduce((s, a) => s + bal(a), 0));
-  const carte = round2(accs.filter(a => a.kind === 'carta').reduce((s, a) => s + bal(a), 0));
-  const n = pendingTx().length;
-  const ym = today.slice(0, 7);
-  const monthTx = live(S.transactions).filter(t => t.status === 'ok' && t.date.startsWith(ym) && t.type !== 'giroconto');
-  let ent = 0, usc = 0; const perVoce = {};
-  for (const t of monthTx) {
-    const a = M.rendicontoAmount(S, t); const v = M.voceOf(S, t.categoryId);
-    if (!v) continue;
-    if (SECTIONS[v.section].income) ent += a; else { usc += a; perVoce[t.categoryId] = (perVoce[t.categoryId] || 0) + a; }
-  }
-  const top = Object.entries(perVoce).sort((a, b) => b[1] - a[1]).slice(0, 6);
-  const max = top.length ? top[0][1] : 1;
-  const soon = live(S.recurrings).filter(r => !r.paused).map(r => ({ r, d: M.nextOccurrence(r) })).filter(x => x.d && M.daysBetween(today, x.d) <= 10).sort((a, b) => a.d.localeCompare(b.d));
-  const recent = live(S.transactions).filter(t => t.status === 'ok').sort((a, b) => b.date.localeCompare(a.date) || (b.updatedAt - a.updatedAt)).slice(0, 6);
-  const driveHint = !clientId() ? '' : (ui.sync === 'off' ? `<button class="banner" data-a="go" data-v="drive"><span class="count">☁︎</span><span><b>Collega Google Drive</b><br><span class="small">Per avere gli stessi dati su telefono e computer, e una copia di sicurezza.</span></span></button>` : '');
-  const standalone = window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone;
-  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  const installHint = standalone || localStorage.getItem('10p-hide-install') ? '' : `<div class="card small"><div class="row between"><b>Installa 10% come app</b><button class="btn ghost small" data-a="hideInstall">Chiudi</button></div>
-    ${isIOS ? 'Su iPhone: apri questa pagina con <b>Safari</b>, tocca <b>Condividi</b> (il quadrato con la freccia) e poi <b>Aggiungi alla schermata Home</b>.'
-      : 'Su Android (Chrome): menu ⋮ → <b>Installa app</b>. Sul computer (Chrome o Edge): icona di installazione nella barra dell\'indirizzo. Su Mac con Safari: menu <b>File → Aggiungi al Dock</b>.'}</div>`;
-  return `
-  ${installHint}
-  ${n ? `<button class="banner" data-a="go" data-v="inbox"><span class="count">${n}</span><span><b>${n === 1 ? '1 movimento da confermare' : n + ' movimenti da confermare'}</b><br><span class="small">Non contano nel rendiconto finché non li confermi.</span></span></button>` : ''}
-  ${driveHint}
-  <div class="card hero">
-    <h2>Disponibilità</h2>
-    <div class="big">${money(disp)}</div>
-    ${carte ? `<div class="sub">Carte di credito da pagare: ${money(-carte)}</div>` : ''}
-  </div>
-  <div class="list">${accs.map(a => `<button class="item" data-a="openAcc" data-id="${a.id}"><span class="ic">${{ banca: '🏦', cassa: '💶', carta: '💳', altri: '📲', economato: '📒' }[a.kind] || '💼'}</span><span class="tx"><div class="t">${esc(a.name)}</div><div class="s">${esc(ACCOUNT_KINDS[a.kind]?.label || '')}</div></span><span class="amt ${bal(a) < 0 ? 'out' : ''}">${money(bal(a))}</span></button>`).join('')}</div>
+var uo=Object.defineProperty;var da=(t,e)=>{for(var a in e)uo(t,a,{get:e[a],enumerable:!0})};var $e={};da($e,{ACCOUNT_KINDS:()=>ce,CATS_VERSION:()=>se,COLLECTIONS:()=>Mt,DEFAULT_CATEGORIES:()=>ua,FREQS:()=>Jt,SECTIONS:()=>nt,addDays:()=>de,addMonthsClamped:()=>pa,balance:()=>bo,balances:()=>ht,budgetFor:()=>Z,byId:()=>dt,catLabel:()=>fo,createInitialState:()=>Te,daysBetween:()=>At,defaultCategories:()=>Tt,emptyState:()=>Nt,firstIndexOnOrAfter:()=>be,fondi:()=>De,hash:()=>Ht,isIncomeCat:()=>rt,live:()=>k,mergeStates:()=>Me,nextOccurrence:()=>ge,nota:()=>Qt,noteFor:()=>xt,now:()=>M,occurrence:()=>fe,pad:()=>F,parseAmount:()=>it,pauseRecurring:()=>ve,pickable:()=>pe,prefs:()=>gt,remove:()=>mo,rendiconto:()=>St,rendicontoAmount:()=>Ot,resumeRecurring:()=>he,rettifiche:()=>Ne,round2:()=>w,runRecurrings:()=>$t,setBudget:()=>me,todayStr:()=>le,txEffect:()=>ma,uid:()=>Yt,upgradeCategories:()=>ue,upsert:()=>ut,voceOf:()=>vt,voci:()=>ot});var nt={EO:{label:"Entrate ordinarie",income:!0},ES:{label:"Entrate straordinarie",income:!0},UO:{label:"Uscite ordinarie",income:!1},US:{label:"Uscite straordinarie",income:!1}},ce={banca:{label:"Conto in banca",fondo:"Banca"},cassa:{label:"Contanti",fondo:"Cassa"},carta:{label:"Carta di credito",fondo:"Carta"},altri:{label:"Altro conto (PayPal, Satispay, titoli\u2026)",fondo:"Altri conti"},economato:{label:"Economato",fondo:"Economato"}},Jt={week:{label:"Ogni settimana",unit:"w",n:1},month:{label:"Ogni mese",unit:"m",n:1},bimonth:{label:"Ogni 2 mesi",unit:"m",n:2},quarter:{label:"Ogni 3 mesi",unit:"m",n:3},half:{label:"Ogni 6 mesi",unit:"m",n:6},year:{label:"Ogni anno",unit:"m",n:12}},ua=[["EO","rap","ISC","\u26EA",["sostentamento clero","remunerazione da attivit\xE0 pastorale","remunerazione"]],["EO","mes","Parrocchia","\u{1F56F}\uFE0F",["messe","ss. messe"]],["EO","ast","Universit\xE0","\u{1F393}",["altri stipendi","stipendio","compensi","lavoro"]],["EO","iba","Interessi","\u{1F3E6}",["interessi bancari"]],["ES","off","Offerte","\u{1F381}",["contributo genitori"]],["ES","apa","Attivit\xE0 pastorali","\u{1F492}",["matrimoni","battesimi"]],["ES","rgr","Regali","\u{1F380}",["regali ricevuti"]],["ES","ras","Rimborsi CSFC","\u21A9\uFE0F",["rimborsi da associazione","rimborsi"]],["ES","riv","Altro","\u2795",["ricavi vari e diversi","varie"]],["UO","cib","Cibo","\u{1F37D}\uFE0F",["alimentari","spesa","ristorante","bar"]],["UO","csc","Casa","\u{1F3E0}",["contributo spese casa","utenze"]],["UO","aff","Affitto","\u{1F511}",[]],["UO","tra","Trasporti","\u{1F686}",["trasporto","treni","benzina","carburante"]],["UO","aut","Auto e scooter","\u{1F6F5}",["automobile assicurazione","automobile manutenzione","assicurazione","manutenzione"]],["UO","atp","Pastorale","\u271D\uFE0F",["attivit\xE0 pastorale","attivit\xE0 pastorale (compr. benzina e viaggi)"]],["UO","rit","Viaggi di comunit\xE0","\u{1F64F}",["ritiri e incontri","ritiri e incontri (comp. benzina)","esercizi spirituali"]],["UO","vva","Viaggi e vacanze","\u{1F9F3}",["viaggi e vacanze personali","viaggi e vacanze personali (comp. benzina)","vacanze"]],["UO","tel","Telefono","\u{1F4F1}",["telefono personale"]],["UO","abo","Abbonamenti","\u{1F4FA}",[]],["UO","ind","Tempo libero","\u{1F3AD}",["intrattenimenti e divertimenti","svago"]],["UO","spo","Attivit\xE0 fisica","\u{1F3C3}",["sport","palestra"]],["UO","glr","Libri e riviste","\u{1F4DA}",["giornali - libri - riviste","libri","giornali"]],["UO","for","Formazione","\u{1F393}",["corsi","studio"]],["UO","abb","Abbigliamento","\u{1F454}",["vestiti"]],["UO","cur","Cura personale","\u{1F487}",["igiene","barbiere"]],["UO","spm","Salute","\u{1F48A}",["spese mediche","farmacia"]],["UO","reg","Regali","\u{1F381}",["regalie"]],["UO","cav","Beneficenza","\u2764\uFE0F",["carit\xE0 varie","carit\xE0"]],["UO","cam","Comunit\xE0 di amicizia","\u{1F91D}",[]],["UO","con","Contributo CSFC","\u{1F3DB}\uFE0F",["contributo associazione csfc","contributo associazione"]],["UO","ocf","Offerte Casa Formazione","\u{1F3EB}",[]],["UO","pre","Previdenza","\u{1F6E1}\uFE0F",["previdenza (pensione, infortuni, malattia)","pensione"]],["UO","tax","Tasse","\u{1F9FE}",["imposte"]],["UO","var","Altro","\u{1F9FA}",["varie"]],["US","alt","Spese straordinarie","\u{1F4E6}",["altro (straordinario)"]]],Mt=["accounts","categories","transactions","recurrings","rules","budgets","notes","prefs"];function Yt(){return globalThis.crypto&&crypto.randomUUID?crypto.randomUUID():"id-"+Date.now().toString(36)+"-"+Math.random().toString(36).slice(2,10)}function M(){return Date.now()}function F(t){return String(t).padStart(2,"0")}function le(){let t=new Date;return`${t.getFullYear()}-${F(t.getMonth()+1)}-${F(t.getDate())}`}function w(t){return Math.round((t+Number.EPSILON)*100)/100}function Ht(t){let e=2166136261;for(let a=0;a<t.length;a++)e^=t.charCodeAt(a),e=Math.imul(e,16777619);return(e>>>0).toString(36)}function it(t){if(typeof t=="number")return t;if(t==null)return NaN;let e=String(t).trim().replace(/\s|€|EUR/gi,"");if(!e)return NaN;let a=/^-/.test(e)||/^\(.*\)$/.test(e);e=e.replace(/[()+-]/g,""),e.includes(",")&&e.includes(".")?e.lastIndexOf(",")>e.lastIndexOf(".")?e=e.replace(/\./g,"").replace(",","."):e=e.replace(/,/g,""):e.includes(",")?e=e.replace(",","."):(e.match(/\./g)||[]).length>1&&(e=e.replace(/\./g,""));let o=parseFloat(e);return isNaN(o)?NaN:a?-o:o}function pa(t,e){let[a,o,n]=t.split("-").map(Number),i=o-1+e,c=a+Math.floor(i/12),r=(i%12+12)%12,s=new Date(c,r+1,0).getDate();return`${c}-${F(r+1)}-${F(Math.min(n,s))}`}function de(t,e){let[a,o,n]=t.split("-").map(Number),i=new Date(a,o-1,n+e);return`${i.getFullYear()}-${F(i.getMonth()+1)}-${F(i.getDate())}`}function At(t,e){let[a,o,n]=t.split("-").map(Number),[i,c,r]=e.split("-").map(Number);return Math.round((Date.UTC(i,c-1,r)-Date.UTC(a,o-1,n))/864e5)}function Nt(){let t={version:1};for(let e of Mt)t[e]=[];return t}function Tt(){return ua.map(([t,e,a,o,n],i)=>({id:"cat-"+e,code:e,name:a,section:t,icon:o,aliases:n,parentId:null,order:i,archived:!1,updatedAt:1}))}var se=3,ze={aus:"aut",man:"aut"},po={"out-cibo":"cib","out-casa":"csc","out-affitto":"aff","out-trasporti":"tra","out-pastorale":"atp","out-viaggi":"vva","out-viaggi-comunita":"rit","out-veicoli-ass":"aut","out-veicoli-man":"aut","out-telefono":"tel","out-abbonamenti":"abo","out-tempo-libero":"ind","out-attivita-fisica":"spo","out-libri":"glr","out-formazione":"for","out-abbigliamento":"abb","out-cura":"cur","out-salute":"spm","out-regali":"reg","out-beneficenza":"cav","out-comunita-amicizia":"cam","out-contributo-csfc":"con","out-casa-formazione":"ocf","out-tasse":"tax","out-previdenza":"pre","out-altro":"var","out-straordinarie":"alt","in-isc":"rap","in-parrocchia":"mes","in-universita":"ast","in-attivita-pastorali":"apa","in-offerte":"off","in-regali":"rgr","in-rimborsi-csfc":"ras","in-interessi":"iba","in-altro":"riv"};function ue(t){let e=k(t.prefs)[0];if(!e||(e.catsVersion||0)>=se){let r=!1;for(let s of Tt())t.categories.find(u=>u.id===s.id)||(t.categories.push(s),r=!0);return r}let a=M(),o=Tt();for(let r of o){let s=t.categories.find(u=>u.id===r.id);s?Object.assign(s,{name:r.name,icon:r.icon,section:r.section,order:r.order,aliases:r.aliases,parentId:null,deleted:!1,archived:!1,updatedAt:a}):t.categories.push({...r,updatedAt:a})}let n=r=>{if(!r)return r;if(r.startsWith("cc-"))return"cat-"+(po[r.slice(3)]||"var");let s=r.startsWith("cat-")?r.slice(4):null;return s&&ze[s]?"cat-"+ze[s]:r},i=r=>String(r||"").trim().toLowerCase(),c=k(t.categories);for(let r of t.transactions){let s=n(r.categoryId);if(r.oldCategory&&r.type!=="giroconto"){let u=r.type==="entrata",l=o.find(f=>nt[f.section].income===u&&(i(f.name)===i(r.oldCategory)||f.aliases.includes(i(r.oldCategory))));l&&(s=l.id)}s!==r.categoryId&&(r.categoryId=s,r.updatedAt=a)}for(let r of["recurrings","rules"])for(let s of t[r]){let u=n(s.categoryId);u!==s.categoryId&&(s.categoryId=u,s.updatedAt=a)}for(let r of t.budgets)n(r.categoryId)!==r.categoryId&&(r.deleted=!0,r.updatedAt=a);for(let r of t.categories)r.id.startsWith("cc-")||r.id.startsWith("cat-")&&ze[r.id.slice(4)]?r.deleted||(r.deleted=!0,r.updatedAt=a):r.parentId&&(r.parentId=null,r.updatedAt=a);return e.catsVersion=se,e.updatedAt=a,!0}function pe(t){return k(t.categories).filter(e=>!e.archived)}function Te({name:t="",startYear:e=2027,accounts:a=[]}={}){let o=Nt();return o.categories=Tt(),o.prefs=[{id:"prefs",name:t,startYear:e,catsVersion:se,updatedAt:M()}],o.accounts=a.map((n,i)=>({id:Yt(),name:n.name,kind:n.kind,opening:w(n.opening||0),format:n.format||null,order:i,archived:!1,updatedAt:M()})),o}function k(t){return t.filter(e=>!e.deleted)}function gt(t){return k(t.prefs)[0]||{id:"prefs",name:"",startYear:new Date().getFullYear()}}function dt(t,e){return t.find(a=>a.id===e&&!a.deleted)}function ut(t,e,a){a.updatedAt=M();let o=t[e],n=o.findIndex(i=>i.id===a.id);return n>=0?o[n]=a:o.push(a),a}function mo(t,e,a){let o=t[e].find(n=>n.id===a);return o&&(o.deleted=!0,o.updatedAt=M()),o}function Me(t,e){let a=Nt();a.version=Math.max(t.version||1,e.version||1);for(let o of Mt){let n=new Map;for(let i of t[o]||[])n.set(i.id,i);for(let i of e[o]||[]){let c=n.get(i.id);(!c||(i.updatedAt||0)>(c.updatedAt||0))&&n.set(i.id,i)}a[o]=[...n.values()]}return a}function ot(t){return k(t.categories).filter(e=>!e.parentId)}function vt(t,e){let a=dt(t.categories,e)||t.categories.find(o=>o.id===e);return a&&a.parentId&&(a=t.categories.find(o=>o.id===a.parentId)||a),a}function rt(t,e){let a=vt(t,e);return a?nt[a.section].income:!1}function fo(t,e){let a=t.categories.find(o=>o.id===e);return a?a.name:"Senza categoria"}function ma(t,e){if(t.deleted||t.status!=="ok")return 0;if(t.type==="giroconto"){let a=0;return t.accountId===e&&(a-=t.amount),t.toAccountId===e&&(a+=t.amount),a}return t.accountId!==e?0:t.type==="rettifica"||t.type==="entrata"?t.amount:-t.amount}function bo(t,e,a){let o=t.accounts.find(c=>c.id===e);if(!o)return 0;let n=o.opening||0,i=`${gt(t).startYear}-01-01`;for(let c of t.transactions)a&&c.date>a||c.date<i||(n+=ma(c,e));return w(n)}function Ot(t,e){return e.deleted||e.status!=="ok"||e.type==="giroconto"||e.type==="rettifica"||!e.categoryId?0:(rt(t,e.categoryId)?e.type==="entrata"?1:-1:e.type==="uscita"?1:-1)*e.amount}function St(t,e,a=null){let o={};for(let r of ot(t))o[r.id]=0;let n=String(e);for(let r of t.transactions){if(!r.date||r.date.slice(0,4)!==n||a&&!a.has(r.accountId))continue;let s=Ot(t,r);if(!s)continue;let u=vt(t,r.categoryId);u&&(o[u.id]=w((o[u.id]||0)+s))}let i=0,c=0;for(let r of ot(t))nt[r.section].income?i+=o[r.id]||0:c+=o[r.id]||0;return{totals:o,entrate:w(i),uscite:w(c),avanzo:w(i-c)}}function Z(t,e,a){let o=k(t.budgets).find(n=>n.year===Number(e)&&n.categoryId===a);return o?o.amount:0}function me(t,e,a,o){let n=`${e}-${a}`;ut(t,"budgets",{id:n,year:Number(e),categoryId:a,amount:w(o||0)})}function ht(t,e){let a={};for(let n of t.accounts)a[n.id]=n.opening||0;let o=`${gt(t).startYear}-01-01`;for(let n of t.transactions)n.deleted||n.status!=="ok"||e&&n.date>e||n.date<o||(n.type==="giroconto"?(n.accountId in a&&(a[n.accountId]-=n.amount),n.toAccountId in a&&(a[n.toAccountId]+=n.amount)):n.accountId in a&&(a[n.accountId]+=n.type==="rettifica"||n.type==="entrata"?n.amount:-n.amount));for(let n in a)a[n]=w(a[n]);return a}function De(t,e,a=null){let o={Banca:0,Cassa:0,Economato:0,"Altri conti":0,Carta:0},n=ht(t,e);for(let i of k(t.accounts)){if(a&&!a.has(i.id))continue;let c=ce[i.kind]?.fondo||"Altri conti";o[c]=w(o[c]+(n[i.id]||0))}return o}function Ne(t,e,a=null){let o=0;for(let n of k(t.transactions))n.type!=="rettifica"||n.status!=="ok"||!n.date.startsWith(String(e))||a&&!a.has(n.accountId)||(o+=n.amount);return w(o)}function xt(t,e){return k(t.notes).find(o=>o.year===Number(e))||{id:"nota-"+e,year:Number(e),f:{}}}function Qt(t,e,a=null){let o=xt(t,e).f||{},n=K=>Number(o[K])||0,i=De(t,`${e-1}-12-31`,a),c=De(t,`${e}-12-31`,a),r={b:n("faB"),c:n("faC"),d:n("faD")},s={b:n("fsB"),c:n("fsC"),d:n("fsD")};r.e=w(r.b+r.c-r.d),s.e=w(s.b+s.c-s.d);let u={banca:{b:w(i.Banca-r.b-s.b),c:w(c.Banca-r.e-s.e)},economato:{b:i.Economato,c:c.Economato},cassa:{b:i.Cassa,c:c.Cassa},altri:{b:i["Altri conti"],c:c["Altri conti"]}},l={b:n("crB"),c:n("crC")},f={b:w(n("deB")-i.Carta),c:w(n("deC")-c.Carta)},v=w(u.banca.c+u.economato.c+u.cassa.c+u.altri.c),$=w(v+r.e+s.e+l.c-f.c),I=w(u.banca.b+u.economato.b+u.cassa.b+u.altri.b+r.b+s.b+l.b-f.b),T=St(t,e,a),L=n("d49");return{A:u,fondoAuto:r,fondoSol:s,crediti:l,debiti:f,liquido:v,totale:$,iniziale:I,variazione:w($-I),avanzo:T.avanzo,carteInizio:w(-i.Carta),carteFine:w(-c.Carta),D:{personale:w(s.e+L),solidarieta:s.e,personaliAltri:L,fraternita:w($-s.e-L),liquidoNetto:w(v-L),auto:r.e,creditiDebiti:w(l.c-f.c)}}}function fe(t,e){let a=Jt[t.freq]||Jt.month;return a.unit==="w"?de(t.start,7*a.n*e):pa(t.start,a.n*e)}function be(t,e){let a=0,o=Jt[t.freq]||Jt.month;if(e>t.start){let n=At(t.start,e);a=Math.max(0,Math.floor(o.unit==="w"?n/(7*o.n):n/(30.44*o.n))-2)}for(;fe(t,a)<e;)a++;return a}function ge(t){if(t.paused||t.deleted)return null;let e=fe(t,t.nextK||0);return t.end&&e>t.end?null:e}function $t(t,e=le()){let a=0;for(let o of k(t.recurrings)){if(o.paused)continue;let n=o.nextK||0,i=0;for(;i++<400;){let c=fe(o,n);if(c>e||o.end&&c>o.end)break;let r=`rec-${o.id}-${c}`;t.transactions.find(s=>s.id===r)||(ut(t,"transactions",{id:r,date:c,amount:o.amount,type:o.type,categoryId:o.type==="giroconto"?null:o.categoryId,accountId:o.accountId,toAccountId:o.toAccountId||null,note:o.name,status:o.autoConfirm&&!o.variable?"ok":"pending",source:{kind:"recurring"},recurringId:o.id}),a++),n++}n!==(o.nextK||0)&&(o.nextK=n,o.updatedAt=M())}return a}function ve(t){t.paused=!0,t.pausedAt=le(),t.updatedAt=M()}function he(t,e=le()){t.paused=!1,t.pausedAt=null,t.nextK=Math.max(t.nextK||0,be(t,e)),t.updatedAt=M()}var Je={};da(Je,{applyLearned:()=>Xt,commitAppImport:()=>We,commitImport:()=>Pe,detectAndParse:()=>qe,guessOldCat:()=>_e,keyMatch:()=>ga,learn:()=>Kt,loadExcelJS:()=>we,merchantKey:()=>Ue,parseCSV:()=>fa,prepareAppImport:()=>Ge,prepareImport:()=>je,readFile:()=>Re,readXlsx:()=>ba,suggest:()=>Fe});function fa(t){t=t.replace(/^﻿/,"");let e=t.split(/\r?\n/)[0]||"",a=(e.match(/;/g)||[]).length>(e.match(/,/g)||[]).length?";":",",o=[],n=[],i="",c=!1;for(let r=0;r<t.length;r++){let s=t[r];c?s==='"'?t[r+1]==='"'?(i+='"',r++):c=!1:i+=s:s==='"'?c=!0:s===a?(n.push(i),i=""):s===`
+`||s==="\r"?(s==="\r"&&t[r+1]===`
+`&&r++,n.push(i),o.push(n),n=[],i=""):i+=s}return(i!==""||n.length)&&(n.push(i),o.push(n)),o.filter(r=>r.some(s=>String(s).trim()!==""))}function P(t){if(t==null)return"";if(t instanceof Date)return`${F(t.getDate())}/${F(t.getMonth()+1)}/${t.getFullYear()}`;if(typeof t=="object"){if(t.richText)return t.richText.map(e=>e.text).join("");if(t.text)return String(t.text);if("result"in t)return P(t.result)}return String(t)}async function ba(t){let e=await we(),a=new e.Workbook;await a.xlsx.load(t);let o=[];return a.eachSheet(n=>{let i=[];n.eachRow({includeEmpty:!1},c=>{let r=c.values.slice(1).map(s=>s&&typeof s=="object"&&!(s instanceof Date)?"result"in s?s.result:P(s):s);i.push(r)}),o.push({name:n.name,rows:i})}),o}var Oe=null;function we(){return globalThis.ExcelJS?Promise.resolve(globalThis.ExcelJS):(Oe||(Oe=new Promise((t,e)=>{let a=document.createElement("script");a.src="vendor/exceljs.min.js",a.onload=()=>t(globalThis.ExcelJS),a.onerror=()=>e(new Error("Impossibile caricare il modulo Excel")),document.head.appendChild(a)})),Oe)}function Vt(t,e){if(t instanceof Date)return`${t.getFullYear()}-${F(t.getMonth()+1)}-${F(t.getDate())}`;if(typeof t=="number"&&t>2e4&&t<8e4){let u=new Date(Math.round((t-25569)*864e5));return`${u.getUTCFullYear()}-${F(u.getUTCMonth()+1)}-${F(u.getUTCDate())}`}let a=String(t||"").trim(),o=a.match(/^(\d{4})-(\d{2})-(\d{2})/);if(o)return`${o[1]}-${o[2]}-${o[3]}`;if(o=a.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})/),!o)return null;let[n,i,c]=[Number(o[1]),Number(o[2]),Number(o[3])];c<100&&(c+=2e3);let r,s;return e==="mdy"?(s=n,r=i):(r=n,s=i),s>12&&r<=12&&([r,s]=[s,r]),s<1||s>12||r<1||r>31?null:`${c}-${F(s)}-${F(r)}`}function Ct(t){return String(t||"").toLowerCase().replace(/\s+/g," ").trim()}function Bt(t,e){for(let a=0;a<Math.min(t.length,30);a++){let o=t[a].map(n=>Ct(P(n)));if(e.every(n=>o.some(i=>i===n||i.startsWith(n))))return a}return-1}function N(t,e){let a=t.map(n=>Ct(P(n))),o=a.findIndex(n=>n===e);return o<0&&(o=a.findIndex(n=>n.startsWith(e))),o}function qe(t,e=""){for(let o of t){let n=Bt(o.rows,["data","descrizione","importo","dettagli completi"]);if(n>=0){let i=o.rows[n],c={d:N(i,"data"),desc:N(i,"descrizione"),amt:N(i,"importo"),det:N(i,"dettagli completi"),ref:N(i,"riferimento")},r=[];for(let f of o.rows.slice(n+1)){let v=Vt(f[c.d],"mdy"),$=it(f[c.amt]);!v||isNaN($)||r.push({date:v,amount:w(-$),desc:P(f[c.desc]).replace(/\s{2,}/g,"  ").trim(),details:P(f[c.det]).trim(),ref:c.ref>=0?P(f[c.ref]).replace(/'/g,"").trim():""})}let s=null,u=t.find(f=>/riepilogo/i.test(f.name));if(u){let f=v=>{let $=u.rows.find(I=>Ct(P(I[0])).startsWith(v));return $?it($[1]):null};s={addebiti:f("addebiti"),crediti:f("pagamenti e crediti")}}let l=n>0?P(o.rows[0]?.[1]||""):"";return{format:"amex",label:"American Express"+(l?" \u2014 "+l.replace(/^.*\/\s*/,""):""),rows:r,totals:s}}}for(let o of t){let n=Bt(o.rows,["data contabile","importo","causale"]);if(n>=0){let i=o.rows[n],c={d:N(i,"data contabile"),v:N(i,"data valuta"),amt:N(i,"importo"),desc:N(i,"causale")},r=[];for(let s of o.rows.slice(n+1)){let u=Vt(s[c.d],"dmy"),l=it(s[c.amt]);if(!u||isNaN(l))continue;let f=P(s[c.desc]).replace(/\s{2,}/g," ").trim();r.push({date:u,amount:w(l),desc:f,details:"",ref:""})}return{format:"bpm",label:"Banco BPM \u2014 lista movimenti",rows:r,totals:null}}}if(t.filter(o=>Bt(o.rows,["data e ora","categoria","conto","importo in valuta del conto"])>=0).length){let o=[],n=[],i={},c=new Set;for(let r of t){let s=/bonific|trasfer/i.test(r.name),u=s?Bt(r.rows,["data e ora","in uscita","in entrata"]):Bt(r.rows,["data e ora","categoria","conto"]);if(u<0)continue;let l=r.rows[u];if(s){let $={d:N(l,"data e ora"),from:N(l,"in uscita"),to:N(l,"in entrata"),amt:N(l,"importo nella valuta in uscita"),com:N(l,"commento")};for(let I of r.rows.slice(u+1)){let T=Vt(I[$.d],"dmy"),L=it(I[$.amt]);if(!T||isNaN(L)||!L)continue;let K=P(I[$.from]).trim(),X=P(I[$.to]).trim();c.add(K),c.add(X),n.push({date:T,amount:w(Math.abs(L)),from:K,to:X,comment:$.com>=0?P(I[$.com]).trim():""})}continue}let f=/entrat|incom|redd/i.test(r.name)?"in":"out",v={d:N(l,"data e ora"),cat:N(l,"categoria"),acc:N(l,"conto"),amt:N(l,"importo in valuta del conto"),com:N(l,"commento")};for(let $ of r.rows.slice(u+1)){let I=Vt($[v.d],"dmy"),T=it($[v.amt]);if(!I||isNaN(T)||!T)continue;let L=P($[v.cat]).trim()||"Senza categoria",K=P($[v.acc]).trim();c.add(K);let X=f+":"+L;i[X]=i[X]||{dir:f,name:L,count:0,total:0},i[X].count++,i[X].total=w(i[X].total+Math.abs(T)),o.push({date:I,amount:w(f==="in"?Math.abs(T):-Math.abs(T)),desc:v.com>=0?P($[v.com]).trim():"",oldCat:L,oldAcc:K,dir:f})}}return{format:"app",label:"Esportazione di un'app di spese (con categorie)",rows:o,transfers:n,cats:Object.values(i).sort((r,s)=>s.count-r.count),oldAccounts:[...c].filter(Boolean),totals:null}}for(let o of t){let n=Bt(o.rows,["data"]);if(n<0)continue;let i=o.rows[n],c=N(i,"data"),r=N(i,"importo");r<0&&(r=N(i,"amount"));let s=N(i,"entrate"),u=N(i,"uscite"),l=N(i,"descrizione");if(l<0&&(l=N(i,"causale")),l<0&&(l=N(i,"dettaglio")),c<0||r<0&&(s<0||u<0))continue;let f=[];for(let v of o.rows.slice(n+1)){let $=Vt(v[c],"dmy"),I=r>=0?it(v[r]):(it(v[s])||0)-Math.abs(it(v[u])||0);!$||isNaN(I)||f.push({date:$,amount:w(I),desc:l>=0?P(v[l]).trim():"",details:"",ref:""})}if(f.length)return{format:"generic",label:"Formato generico ("+(e||"file")+")",rows:f,totals:null}}return null}async function Re(t){let e=t.name||"";if(/\.csv$|\.txt$/i.test(e))return qe([{name:"csv",rows:fa(await t.text())}],e);if(/\.xlsx$|\.xlsm$/i.test(e))return qe(await ba(await t.arrayBuffer()),e);throw/\.xls$/i.test(e)?new Error("Il vecchio formato .xls non \xE8 supportato: scarica il file in .xlsx oppure in CSV."):/\.pdf$/i.test(e)?new Error("I PDF non sono ancora supportati in questa versione: scarica il file in Excel o CSV."):new Error("Formato non riconosciuto. Usa un file Excel (.xlsx) o CSV.")}var go=[/^pagamento con carta - /,/^spesa pagobancomat - /,/^pagamento internet - /,/^pagamento pos /,/^addebito diretto sdd - sdd core: \S+ /,/^sdd core: \S+ /,/^carta\s?\*+\s?\d+\s*/,/^mc digit-?/,/^mastercard-?/,/^-?\d{1,2}:\d{2}-/,/^bon\.da /,/^vs\.disp\. rif\. \S+ favore /,/^paypal \*/,/^sumup\s?\*/,/^market pay\s?\*/,/^www\./];function Ue(t){let e=Ct(t).replace(/[{}`]/g,"");for(let n=0;n<4;n++)for(let i of go)e=e.replace(i,"");e=e.replace(/-?\d{1,2}:\d{2}-/g," ").replace(/[^a-zà-ú ]/g," ").replace(/\s+/g," ").trim();let a=new Set(["srl","snc","sas","spa","s","a","r","l","di","e","c","ita","it","roma","reggio","nell","emilia","rm","re","da","contab","nr","bonifico","sepa"]);return e.split(" ").filter(n=>n.length>1&&!a.has(n)).slice(0,3).join(" ")}var vo=[{re:/american express|addebito in c\/c salvo buon fine/,transfer:"carta-amex"},{re:/nexi payments|spesa con carta di credito/,transfer:"carta"},{re:/sott\.fondi|sottoscrizione .*dep|titoli/,transfer:"altri-titoli"},{re:/paypal instant transfer|paypal europe/,transfer:"altri-paypal"},{re:/satispay/,transfer:"altri-satispay"},{re:/prelievo|prel\. ?bancomat|atm /,transfer:"cassa"},{re:/istituto centrale per il sostent|sostentamento clero/,code:"rap",income:!0},{re:/messe|messes|ss\.? ?messe|intenzion/,code:"mes",income:!0},{re:/interessi|competenze a credito/,code:"iba",income:!0},{re:/competenze|interessi passivi/,code:"var",income:!1},{re:/associazione civile comunita|comunita' sacerd|csfc/,code:"ras",income:!0},{re:/associazione civile comunita|comunita' sacerd|csfc/,code:"con",income:!1},{re:/wind tre|windtre|tim s\.p\.a|vodafone|iliad|ho\. mobile|fastweb/,code:"tel"},{re:/contributo casa|spese casa|enel|acea|\bgas\b|condominio/,code:"csc"},{re:/affitto|canone locazione/,code:"aff"},{re:/imposta di bollo|tasse|agenzia entrate|f24/,code:"tax"},{re:/farmacia|parafarmacia|ospedale|medic|dentist|ottica/,code:"spm"},{re:/libreria|feltrinelli|mondadori|edicola|giornal|scribd|kindle|audible/,code:"glr"},{re:/abbigliamento|calzature|zara|ovs|h&m/,code:"abb"},{re:/decathlon|palestra|piscina|sport/,code:"spo"},{re:/barbiere|parrucchier|profumeria|erbolario|cosmetic/,code:"cur"},{re:/articoli religiosi/,code:"atp"},{re:/assicurazion|officina|gommista|meccanic|revisione/,code:"aut"},{re:/stazioni di servizio|carburant|\beni\d*|tamoil|\bq8\b|\bip\b|\besso\b|agip|pedaggi|autostrade|telepass/,code:"tra"},{re:/italotreno|trenitalia|italo |frecciarossa|\bnugo\b|atac|metro|taxi|dott |lime /,code:"tra"},{re:/air france|transavia|ryanair|easyjet|vueling|ita airways|alitalia|booking\.com|airbnb|hotel/,code:"vva"},{re:/fast food|bar, tavola calda|ristorant|pizz|mc donald|pasticceri|gelater|supermercato|coop |conad|esselunga|eurospar|carrefour|lidl|pam /,code:"cib"},{re:/netflix|spotify|disney|dazn|apple\.com\/bill|icloud|prime video|anthropic|claude/,code:"abo"},{re:/cinema|teatro|museo|ticketone|vivaticket/,code:"ind"},{re:/canone carta|commissioni|spese tenuta|canone \/ forfait/,code:"var"},{re:/tabacc|amazon/,code:"var"}];function Le(t,e){return k(t.categories).find(a=>a.code===e&&!a.archived)}function Be(t,e,a){let o=k(t.accounts).filter(i=>i.id!==a&&!i.archived),n=(i,c)=>o.find(r=>r.kind===i&&(!c||c.test(r.name.toLowerCase())));switch(e){case"carta-amex":return n("carta",/amex|american/)||n("carta");case"carta":return o.find(i=>i.kind==="carta"&&!/amex|american/.test(i.name.toLowerCase()))||null;case"altri-titoli":return n("altri",/titol|invest|fond|dossier/)||null;case"altri-paypal":return n("altri",/paypal/)||null;case"altri-satispay":return n("altri",/satispay/)||null;case"cassa":return n("cassa");case"banca":return n("banca")}return null}function ga(t,e){if(!t||!e)return!1;let a=t.split(" "),o=e.split(" ");return a[0]!==o[0]||a[0].length<3?!1:a.length<2||o.length<2?a.length===o.length:a[1].startsWith(o[1])||o[1].startsWith(a[1])}function Fe(t,e,a){let o=Ct(e.desc+" "+(e.details||"")),n=Ue(e.desc),i=e.amount>0,c=i?"in":"out",r=k(t.rules).filter(l=>l.dir===c&&l.key),s=r.find(l=>l.key===n)||r.find(l=>ga(l.key,n));if(s){if(s.type==="giroconto"){let l=dt(t.accounts,s.otherAccountId);if(l)return{type:"giroconto",otherAccountId:l.id,why:"imparato"}}else if(dt(t.categories,s.categoryId))return{type:i?"entrata":"uscita",categoryId:s.categoryId,why:"imparato"}}let u=Ct(k(t.prefs)[0]?.name||"");if(u&&u.length>4){let l=u.split(" ").filter(Boolean);if(l.length>=2&&l.every(f=>o.includes(f))&&/bon\.da|vs\.disp|bonifico/.test(o))return{type:"giroconto",otherAccountId:null,why:"bonifico a tuo nome"}}for(let l of vo){if(!l.re.test(o)||l.income===!0&&!i||l.income===!1&&i)continue;if(l.transfer){let v=Be(t,l.transfer,null),$=v&&a&&v.id===a.id?Be(t,"banca",a.id):Be(t,l.transfer,a?.id);if($&&$.id!==a?.id)return{type:"giroconto",otherAccountId:$.id,why:"giroconto riconosciuto"};continue}let f=Le(t,l.code);if(f){let v=f.section.startsWith("E");return{type:i?"entrata":"uscita",categoryId:f.id,why:"riconosciuto",mismatch:v!==i}}}return{type:i?"entrata":"uscita",categoryId:null,why:""}}function je(t,e,a){let o=dt(t.accounts,a),n={},i=[];for(let l of e.rows){let f=l.ref?`${a}|ref|${l.ref}`:`${a}|${l.date}|${l.amount}|${Ct(l.desc)}`;n[f]=(n[f]||0)+1;let v="imp-"+Ht(f+"|"+n[f]),$=k(t.transactions).find(T=>T.id===v||(T.links||[]).includes(v)),I=Fe(t,l,o);i.push({id:v,row:l,sug:I,duplicate:!!$})}let c=i.filter(l=>!l.duplicate),r=w(e.rows.filter(l=>l.amount>0).reduce((l,f)=>l+f.amount,0)),s=w(e.rows.filter(l=>l.amount<0).reduce((l,f)=>l-f.amount,0)),u=null;if(e.totals&&e.totals.addebiti!=null){let l=Math.abs(s-e.totals.addebiti)<.005,f=e.totals.crediti==null||Math.abs(r-Math.abs(e.totals.crediti))<.005;u={ok:l&&f,text:l&&f?`I totali corrispondono al riepilogo della carta: spese ${ye(s)}, pagamenti ${ye(r)}.`:`Attenzione: i totali non corrispondono al riepilogo (spese lette ${ye(s)} invece di ${ye(e.totals.addebiti)}). Controlla il file.`}}return{items:i,fresh:c,duplicates:i.length-c.length,sumIn:r,sumOut:s,check:u,account:o}}function ye(t){return new Intl.NumberFormat("it-IT",{style:"currency",currency:"EUR"}).format(t)}function Pe(t,e,a={}){let o=e.account.id,n=0,i=0;for(let c of e.fresh){let{row:r,sug:s}=c,u=Math.abs(r.amount),l=r.amount>0,f=r.desc+(r.details?" \u2014 "+r.details:"");if(s.type==="giroconto"){let I=k(t.transactions).find(T=>T.type==="giroconto"&&Math.abs(T.amount-u)<.005&&Math.abs(At(T.date,r.date))<=10&&(l?T.toAccountId===o||!T.toAccountId&&T.accountId!==o:T.accountId===o||!T.accountId&&T.toAccountId!==o)&&T.importAccountId!==o&&!(T.links||[]).some(L=>L.startsWith("acc:"+o)));if(I){I.links=[...I.links||[],c.id,"acc:"+o+":"+c.id],l&&!I.toAccountId&&(I.toAccountId=o),!l&&!I.accountId&&(I.accountId=o),I.updatedAt=M(),i++;continue}}let v=k(t.transactions).find(I=>I.recurringId&&!(I.links||[]).length&&I.accountId===o&&Math.abs(I.amount-u)<.005&&Math.abs(At(I.date,r.date))<=6&&(I.type==="entrata"===l||I.type==="giroconto"));if(v){v.links=[c.id],v.date=r.date,v.bankText=f,v.updatedAt=M(),i++;continue}let $={id:c.id,date:r.date,amount:u,note:"",bankText:f,status:"pending",source:{kind:"import",format:a.format||"",file:a.fileName||""},links:[],importAccountId:o,importDir:l?"in":"out"};s.type==="giroconto"?($.type="giroconto",l?($.toAccountId=o,$.accountId=s.otherAccountId||null):($.accountId=o,$.toAccountId=s.otherAccountId||null)):($.type=l?"entrata":"uscita",$.accountId=o,$.categoryId=s.categoryId||null),$.suggested=s.why||"",ut(t,"transactions",$),n++}return{created:n,linked:i}}function Kt(t,e){if(!e.bankText)return;let a=Ue(e.bankText.split(" \u2014 ")[0]);if(!a)return;let o=e.importDir||(e.type==="entrata"?"in":"out"),n=k(t.rules).find(i=>i.key===a&&i.dir===o);n||(n={id:Yt(),key:a,dir:o}),e.type==="giroconto"?(n.type="giroconto",n.otherAccountId=o==="in"?e.accountId:e.toAccountId,n.categoryId=null):(n.type="categoria",n.categoryId=e.categoryId),ut(t,"rules",n)}function Xt(t){let e=0;for(let a of k(t.transactions)){if(a.status!=="pending"||!a.bankText||a.categoryId||a.type==="giroconto")continue;let o={desc:a.bankText.split(" \u2014 ")[0],details:"",amount:a.importDir==="in"||a.type==="entrata"?1:-1},n=dt(t.accounts,a.importAccountId||a.accountId),i=Fe(t,o,n);i.why==="imparato"&&i.categoryId&&(a.categoryId=i.categoryId,a.suggested="come prima",a.updatedAt=M(),e++)}return e}var ho={out:[[/cibo|aliment|spesa|ristor|bar|pranz|cena/,"cib"],[/affitto/,"aff"],[/casa|utenz/,"csc"],[/trasport|treno|benzin|carbur|taxi|bus|metro/,"tra"],[/auto|scooter|moto|assicuraz/,"aut"],[/regal/,"reg"],[/libr|rivist|giornal/,"glr"],[/abbonament/,"abo"],[/tempo libero|svago|divertim/,"ind"],[/attivit. fisic|sport|palestr/,"spo"],[/benefic|carit|donaz/,"cav"],[/telefon|cellular/,"tel"],[/salute|medic|farmac/,"spm"],[/abbigl|vestit/,"abb"],[/cura person|igiene/,"cur"],[/formazion|cors|studio/,"for"],[/tasse|impost/,"tax"],[/viaggi di comunit|ritir|esercizi/,"rit"],[/viagg|vacanz/,"vva"],[/pastoral/,"atp"],[/contributo csfc|associazione/,"con"],[/comunit/,"cam"],[/previdenz|pension/,"pre"]],in:[[/isc|sostentamento/,"rap"],[/parrocch|mess/,"mes"],[/interess/,"iba"],[/attivit. pastoral|matrimon/,"apa"],[/regal|dono/,"rgr"],[/offert/,"off"],[/universit|stipend|lavoro|compens/,"ast"],[/rimbors/,"ras"]]};function _e(t,e,a){let o=a.trim().toLowerCase(),n=k(t.rules).find(u=>u.dir==="map"&&u.key===`oldcat:${e}:${o}`);if(n&&dt(t.categories,n.categoryId)&&!dt(t.categories,n.categoryId).archived)return n.categoryId;let i=k(t.categories).filter(u=>!u.archived&&$o(u)===(e==="in")),c=i.find(u=>u.name.toLowerCase()===o)||i.find(u=>(u.aliases||[]).includes(o));if(c)return c.id;let r=a.toLowerCase();for(let[u,l]of ho[e])if(u.test(r)){let f=Le(t,l);if(f)return f.id}let s=Le(t,e==="in"?"riv":"var");return s?s.id:null}function Ge(t,e){let a={},o=0,n=[];for(let c of e.rows){let r=`app|${c.date}|${c.amount}|${c.oldCat}|${c.oldAcc}|${c.desc}`;a[r]=(a[r]||0)+1;let s="imp-"+Ht(r+"|"+a[r]);k(t.transactions).find(u=>u.id===s)?o++:n.push({id:s,row:c})}let i=[];for(let c of e.transfers||[]){let r=`appgir|${c.date}|${c.amount}|${c.from}|${c.to}|${c.comment}`;a[r]=(a[r]||0)+1;let s="imp-"+Ht(r+"|"+a[r]);k(t.transactions).find(u=>u.id===s)?o++:i.push({id:s,tr:c})}return{fresh:n,freshTr:i,duplicates:o}}function We(t,e,a,o,{confirmed:n=!0,fileName:i=""}={}){let c=0;for(let{id:r,row:s}of a.fresh){let u=o.accounts[s.oldAcc],l=o.cats[s.dir+":"+s.oldCat]||null;ut(t,"transactions",{id:r,date:s.date,amount:Math.abs(s.amount),type:s.dir==="in"?"entrata":"uscita",accountId:u,categoryId:l,note:s.desc||"",bankText:"",oldCategory:s.oldCat,status:n&&l&&u?"ok":"pending",source:{kind:"import",format:"app",file:i},links:[],importAccountId:u,importDir:s.dir}),c++}for(let{id:r,tr:s}of a.freshTr){let u=o.accounts[s.from],l=o.accounts[s.to];u&&l&&u===l||(ut(t,"transactions",{id:r,date:s.date,amount:s.amount,type:"giroconto",accountId:u||null,toAccountId:l||null,note:s.comment||"",status:n&&u&&l?"ok":"pending",source:{kind:"import",format:"app",file:i},links:[]}),c++)}for(let[r,s]of Object.entries(o.cats)){if(!s)continue;let[u,...l]=r.split(":"),f=`oldcat:${u}:${l.join(":").toLowerCase()}`,v=k(t.rules).find($=>$.dir==="map"&&$.key===f)||{id:Yt(),dir:"map",key:f};v.categoryId=s,v.type="categoria",ut(t,"rules",v)}return{created:c}}function $o(t){return!!nt[t.section]?.income}var va="https://www.googleapis.com/auth/drive.appdata",ha="10percento-dati.json",Ut="https://www.googleapis.com/drive/v3",$a="https://www.googleapis.com/upload/drive/v3",qt="10p-token",Lt="10p-rt",Q=null,Ie=null,Zt=()=>(window.APP_CONFIG&&window.APP_CONFIG.authServer||"").replace(/\/+$/,""),Ae=t=>{try{return JSON.parse(localStorage.getItem(t)||"null")}catch{return null}},Rt=(t,e)=>{try{e==null?localStorage.removeItem(t):localStorage.setItem(t,JSON.stringify(e))}catch{}};{let t=Ae(qt)||(()=>{try{return JSON.parse(sessionStorage.getItem(qt)||"null")}catch{return null}})();t&&t.expires_at>Date.now()+6e4&&(Q=t)}function Ye(t,e){Q={access_token:t,expires_at:Date.now()+(Number(e)||3600)*1e3},Rt(qt,Q)}function yo(){return globalThis.google?.accounts?.oauth2?Promise.resolve():new Promise((t,e)=>{let a=document.createElement("script");a.src="https://accounts.google.com/gsi/client",a.async=!0,a.onload=()=>t(),a.onerror=()=>e(new Error("Non riesco a raggiungere Google. Sei connesso a internet?")),document.head.appendChild(a)})}function ya(){return!!(Q&&Q.expires_at>Date.now()+6e4)}function He(){return!!(Zt()&&Ae(Lt))}function V(){return ya()||He()}function wa(){return!!Zt()}async function Qe(t,e){let a;try{a=await fetch(Zt()+t,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(e)})}catch{throw new Error("Senza connessione: riprovo pi\xF9 tardi.")}let o=await a.json().catch(()=>({}));if(!a.ok)throw o.error==="invalid_grant"?(Rt(Lt,null),Object.assign(new Error("L'accesso a Google \xE8 scaduto o \xE8 stato revocato: ricollega Google Drive."),{needAuth:!0})):new Error("Servizio di accesso: "+(o.message||o.error||a.status));return o}async function Ia(){return ya()?!0:He()?(Ie||(Ie=Qe("/refresh",{rt:Ae(Lt)}).then(t=>(Ye(t.access_token,t.expires_in),!0)).finally(()=>{Ie=null})),Ie):!1}async function Ve(t,{first:e=!1}={}){if(!t)throw new Error("Manca l'identificativo Google dell'app (Client ID). Vedi Impostazioni \u2192 Google Drive.");if(await Ia().catch(()=>!1))return Q;if(await yo(),Zt()){let a=await new Promise((n,i)=>{google.accounts.oauth2.initCodeClient({client_id:t,scope:va,ux_mode:"popup",callback:r=>r.error?i(new Error("Accesso a Google non riuscito: "+r.error)):n(r.code),error_callback:r=>i(new Error(r?.type==="popup_closed"?"Finestra di Google chiusa.":"Accesso a Google non riuscito."))}).requestCode()}),o=await Qe("/exchange",{code:a});return Rt(Lt,o.rt),Ye(o.access_token,o.expires_in),Q}return new Promise((a,o)=>{google.accounts.oauth2.initTokenClient({client_id:t,scope:va,callback:i=>{i.error?o(new Error("Accesso a Google non riuscito: "+i.error)):(Ye(i.access_token,i.expires_in),a(Q))},error_callback:i=>o(new Error(i?.type==="popup_closed"?"Finestra di Google chiusa.":"Accesso a Google non riuscito."))}).requestAccessToken({prompt:e?"consent":""})})}async function Aa(){let t=Ae(Lt);if(t&&Zt())try{await Qe("/revoke",{rt:t})}catch{}else Q&&globalThis.google?.accounts?.oauth2&&google.accounts.oauth2.revoke(Q.access_token,()=>{});Q=null,Rt(Lt,null),Rt(qt,null);try{sessionStorage.removeItem(qt)}catch{}}async function pt(t,e={},a=!0){if(!await Ia())throw Object.assign(new Error("Serve riconnettersi a Google"),{needAuth:!0});let o;try{o=await fetch(t,{...e,headers:{Authorization:"Bearer "+Q.access_token,...e.headers||{}}})}catch{throw new Error("Senza connessione: riprovo pi\xF9 tardi.")}if(o.status===401){if(Q=null,Rt(qt,null),a&&He())return pt(t,e,!1);throw Object.assign(new Error("Serve riconnettersi a Google"),{needAuth:!0})}if(!o.ok)throw new Error("Errore di Google Drive ("+o.status+")");return o}async function wo(t){let e=encodeURIComponent(`name='${t}' and trashed=false`);return(await(await pt(`${Ut}/files?spaces=appDataFolder&q=${e}&fields=files(id,name,modifiedTime)&pageSize=10`)).json()).files?.[0]||null}async function Sa(){let t=encodeURIComponent("name contains 'backup-' and trashed=false");return(await(await pt(`${Ut}/files?spaces=appDataFolder&q=${t}&fields=files(id,name,modifiedTime)&orderBy=name desc&pageSize=100`)).json()).files||[]}async function xa(t,e){let a={name:t,parents:["appDataFolder"],mimeType:"application/json"},o="b10p"+Math.random().toString(36).slice(2),n=`--${o}\r
+Content-Type: application/json; charset=UTF-8\r
+\r
+${JSON.stringify(a)}\r
+--${o}\r
+Content-Type: application/json\r
+\r
+${e}\r
+--${o}--`;return(await(await pt(`${$a}/files?uploadType=multipart&fields=id`,{method:"POST",headers:{"Content-Type":`multipart/related; boundary=${o}`},body:n})).json()).id}async function Io(t,e){await pt(`${$a}/files/${t}?uploadType=media`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:e})}async function Ca(){let t=await wo(ha);if(!t)return{file:null,data:null};let e=await pt(`${Ut}/files/${t.id}?alt=media`);return{file:t,data:await e.json()}}async function ka(t,e){let a=JSON.stringify(e);return t?await Io(t,a):t=await xa(ha,a),t}async function Ea(t){let e=await Sa(),a=new Date,o=`backup-${a.getFullYear()}-${String(a.getMonth()+1).padStart(2,"0")}-${String(a.getDate()).padStart(2,"0")}.json`,n=e[0];if(n&&Date.now()-new Date(n.modifiedTime).getTime()<7*864e5)return!1;await xa(o,JSON.stringify(t));for(let i of e.slice(11))try{await pt(`${Ut}/files/${i.id}`,{method:"DELETE"})}catch{}return!0}async function za(){return Sa()}async function Da(t){return(await pt(`${Ut}/files/${t}?alt=media`)).json()}async function Ta(){try{return(await(await pt(`${Ut}/about?fields=user(emailAddress,displayName)`)).json()).user}catch{return null}}var te="#,##0.00 [$\u20AC-410];[Red]-#,##0.00 [$\u20AC-410]",So={type:"pattern",pattern:"solid",fgColor:{argb:"FFDCEBFA"}},Ma={type:"pattern",pattern:"solid",fgColor:{argb:"FFF2F2F2"}},Se={style:"thin",color:{argb:"FFBBBBBB"}},xe={top:Se,left:Se,bottom:Se,right:Se};async function xo(t,e,a=null){let o=await we(),n=new o.Workbook;n.creator="10%",n.created=new Date;let c=gt(t).name||"",r="'Libro giornale'",s=n.addWorksheet("Libro giornale",{views:[{state:"frozen",ySplit:3}]});s.columns=[{width:12},{width:12},{width:8},{width:50},{width:13},{width:14},{width:22},{width:30}],s.getCell("A1").value=`Registro transazioni in Euro \u2014 anno ${e}`,s.getCell("A1").font={bold:!0,size:13};let u=["data","importo","COD.","dettaglio","fondo","movimento conto","conto","categoria"];s.getRow(3).values=u,s.getRow(3).font={bold:!0},s.getRow(3).eachCell(m=>{m.fill=Ma,m.border=xe});let l=k(t.transactions).filter(m=>m.status==="ok"&&m.date&&m.date.slice(0,4)===String(e)).filter(m=>!a||a.has(m.accountId)||m.type==="giroconto"&&a.has(m.toAccountId)).sort((m,A)=>m.date.localeCompare(A.date)),f=m=>(t.accounts.find(A=>A.id===m)||{}).name||"?",v=m=>ce[(t.accounts.find(A=>A.id===m)||{}).kind]?.fondo||"Altri conti",$=4,I={};for(let m of l){let A=[m.note,m.bankText].filter(Boolean).join(" \u2014 ").slice(0,200);if(m.type==="giroconto"){for(let[H,ne]of[[m.accountId,-1],[m.toAccountId,1]])!H||a&&!a.has(H)||(s.getRow($).values=[new Date(m.date+"T12:00:00"),null,"gir","Giroconto: "+f(m.accountId)+" \u2192 "+f(m.toAccountId)+(A?" \u2014 "+A:""),v(H),ne*m.amount,f(H),"Giroconto"],I[v(H)]=w((I[v(H)]||0)+ne*m.amount),$++);continue}if(m.type==="rettifica"){s.getRow($).values=[new Date(m.date+"T12:00:00"),null,"ret","Rettifica del saldo"+(A?" \u2014 "+A:""),v(m.accountId),m.amount,f(m.accountId),"Rettifica"],$++;continue}let E=vt(t,m.categoryId),B=t.categories.find(H=>H.id===m.categoryId),bt=m.type==="entrata"?m.amount:-m.amount;s.getRow($).values=[new Date(m.date+"T12:00:00"),Ot(t,m),E?E.code:"",A,v(m.accountId),bt,f(m.accountId),B?B.name:""],I[v(m.accountId)]=w((I[v(m.accountId)]||0)+bt),$++}let T=Math.max($-1,4);for(let m=4;m<=T;m++)s.getCell(`A${m}`).numFmt="dd/mm/yyyy",s.getCell(`B${m}`).numFmt=te,s.getCell(`F${m}`).numFmt=te;let L=m=>`${r}!$${m}$4:$${m}$${T+500}`,K=m=>`SUMIFS(${L("F")},${L("E")},"${m}")`,X=St(t,e,a),na=a?k(t.accounts).filter(m=>a.has(m.id)).map(m=>m.name).join(", "):"tutti";function ia(m,A,E,B){m.columns=[{width:7},{width:44},{width:14},{width:3},{width:7},{width:46},{width:14}],m.getCell("A1").value=A,m.getCell("A1").font={bold:!0,size:13},m.getCell("A3").value="Cognome e Nome:",m.getCell("C3").value=c,m.getCell("C3").font={bold:!0},a&&A.startsWith("Rendiconto")&&(m.getCell("E3").value="Conti inclusi: "+na,m.getCell("E3").font={italic:!0});let bt=ot(t).filter(R=>!R.archived||X.totals[R.id]||Z(t,e+1,R.id)).sort((R,wt)=>(R.order??0)-(wt.order??0)),H=(R,wt,so)=>{let[Gt,ie,Wt]=R==="L"?["A","B","C"]:["E","F","G"],_=wt;for(let[ca,co]of so){co||_++,m.getCell(`${Gt}${_}`).value="COD.",m.getCell(`${ie}${_}`).value=nt[ca].label,m.getCell(`${Wt}${_}`).value="Importo",[Gt,ie,Wt].forEach(It=>{m.getCell(`${It}${_}`).font={bold:!0},m.getCell(`${It}${_}`).fill=Ma,m.getCell(`${It}${_}`).border=xe}),_+=2;for(let It of bt.filter(re=>re.section===ca)){m.getCell(`${Gt}${_}`).value=It.code,m.getCell(`${ie}${_}`).value=It.name;let re=E(It),la=B?B(`${Gt}${_}`):null;m.getCell(`${Wt}${_}`).value=la?{formula:la,result:re}:re,m.getCell(`${Wt}${_}`).numFmt=te,[Gt,ie,Wt].forEach(lo=>{m.getCell(`${lo}${_}`).border=xe}),_++}}return _},ne=H("L",5,[["EO",!0],["ES",!1]]),ro=H("R",5,[["UO",!0],["US",!1]]),q=Math.max(ne,ro)+1,ra=w(bt.filter(R=>nt[R.section].income).reduce((R,wt)=>R+(E(wt)||0),0)),sa=w(bt.filter(R=>!nt[R.section].income).reduce((R,wt)=>R+(E(wt)||0),0));m.getCell(`B${q}`).value="Totale entrate",m.getCell(`C${q}`).value={formula:`SUM(C6:C${q-1})`,result:ra},m.getCell(`F${q}`).value="Totale uscite",m.getCell(`G${q}`).value={formula:`SUM(G6:G${q-1})`,result:sa},m.getCell(`B${q+2}`).value="Avanzo/disavanzo anno corrente",m.getCell(`C${q+2}`).value={formula:`C${q}-G${q}`,result:w(ra-sa)};for(let R of[`B${q}`,`F${q}`,`B${q+2}`,`C${q}`,`G${q}`,`C${q+2}`])m.getCell(R).font={bold:!0};for(let R of[`C${q}`,`G${q}`,`C${q+2}`])m.getCell(R).numFmt=te;return{avanzoCell:`C${q+2}`}}let to=n.addWorksheet("Rendiconto"),eo=ia(to,`Rendiconto in Euro dal 01.01.${e} al 31.12.${e}`,m=>X.totals[m.id]||0,m=>`SUMIF(${L("C")},${m},${L("B")})`),ao=n.addWorksheet("Preventivo");ia(ao,`Preventivo in Euro dal 01.01.${e+1} al 31.12.${e+1}`,m=>Z(t,e+1,m.id)||0,null);let x=Qt(t,e,a),yt=xt(t,e).f||{},Dt=n.addWorksheet("Nota al rendiconto");Dt.columns=[{width:58},{width:18},{width:18},{width:18},{width:18}];let b=(m,A,E={})=>{let B=Dt.getCell(m);return B.value=A,E.eur&&(B.numFmt=te),E.bold&&(B.font={bold:!0}),E.input&&(B.fill=So),E.wrap&&(B.alignment={wrapText:!0,vertical:"top"}),E.border&&(B.border=xe),B},j=(m,A)=>({formula:m,result:A});b("A1",`Note al rendiconto annuale consuntivo dal 01.01.${e} al 31.12.${e}`,{bold:!0}),b("A3","Cognome e Nome:"),b("B3",c,{bold:!0}),a&&b("D3","Conti inclusi: "+na),b("A5","Tutti i valori si intendono in Euro. Le caselle in azzurro sono da compilare, il resto si compila automaticamente.",{wrap:!0}),b("A7","Quadro A: situazione dei conti",{bold:!0}),b("A9","Situazione patrimoniale*",{bold:!0,border:!0}),b("B9",`situazione al 31.12.${e-1}`,{bold:!0,wrap:!0,border:!0}),b("C9",`situazione al 31.12.${e}`,{bold:!0,wrap:!0,border:!0}),b("D9","differenza",{bold:!0,border:!0}),b("E9",j("SUM(C10:C13)",x.liquido),{eur:!0,bold:!0});let oo=[[10,"Saldo banca (sottraendo il valore di eventuali fondi accantonamento presenti)",x.A.banca,"Banca",!0],[11,"Saldo economato (se si \xE8 a debito far precedere l'importo dal segno -)",x.A.economato,"Economato",!1],[12,"Saldo cassa",x.A.cassa,"Cassa",!1],[13,"Investimenti in titoli e altri conti",x.A.altri,"Altri conti",!1]];for(let[m,A,E,B,bt]of oo){b(`A${m}`,A,{wrap:!0,border:!0}),b(`B${m}`,E.b,{eur:!0,border:!0});let H=bt?`B${m}+B19+B20+${K(B)}-(E19+E20)`:`B${m}+${K(B)}`;b(`C${m}`,j(H,E.c),{eur:!0,border:!0}),b(`D${m}`,j(`C${m}-B${m}`,w(E.c-E.b)),{eur:!0,border:!0})}b("A14","* non vanno considerati i fondi accantonamento auto e fondo di solidariet\xE0, cos\xEC come risultano dal quadro B",{wrap:!0}),b("A16","Quadro B: fondi ed esposizione finanziaria",{bold:!0}),["Fondi",`situazione al 31.12.${e-1}`,"quota accumulata nell'anno in corso","somme eventualmente sottratte al fondo","situazione attuale"].forEach((m,A)=>b(`${"ABCDE"[A]}18`,m,{bold:!0,wrap:!0,border:!0}));for(let[m,A,E]of[[19,"Fondo accantonamento auto",x.fondoAuto],[20,"Fondo di solidariet\xE0",x.fondoSol]])b(`A${m}`,A,{border:!0}),b(`B${m}`,E.b,{eur:!0,input:!0,border:!0}),b(`C${m}`,E.c,{eur:!0,input:!0,border:!0}),b(`D${m}`,E.d,{eur:!0,input:!0,border:!0}),b(`E${m}`,j(`B${m}+C${m}-D${m}`,E.e),{eur:!0,border:!0});["Esposizione finanziaria**",`situazione al 31.12.${e-1}`,`situazione al 31.12.${e}`].forEach((m,A)=>b(`${"ABC"[A]}22`,m,{bold:!0,wrap:!0,border:!0})),b("A23","Crediti verso terzi",{border:!0}),b("B23",x.crediti.b,{eur:!0,input:!0,border:!0}),b("C23",x.crediti.c,{eur:!0,input:!0,border:!0}),b("A24","Debiti verso terzi (compreso il saldo delle carte di credito)",{border:!0,wrap:!0}),b("B24",x.debiti.b,{eur:!0,input:!0,border:!0}),b("C24",j(`${w(Number(yt.deC)||0)}+${w(x.carteInizio)}-${K("Carta")}`,x.debiti.c),{eur:!0,border:!0}),b("A25","** indica la situazione creditoria/debitoria con soggetti diversi alla data di chiusura del presente rendiconto",{wrap:!0}),b("C27","Variazione del patrimonio",{bold:!0,wrap:!0}),b("E27","Avanzo da rendiconto",{bold:!0}),b("A28","Variazione del patrimonio confrontata con l'avanzo del rendiconto: i due valori devono approssimativamente coincidere",{wrap:!0}),b("C28",j("B43-(SUM(B10:B13)+SUM(B19:B20)+B23-B24)",x.variazione),{eur:!0,bold:!0,border:!0}),b("E28",j(`Rendiconto!${eo.avanzoCell}`,x.avanzo),{eur:!0,bold:!0,border:!0}),b("A30",`Quadro C: situazione patrimoniale complessiva al 31.12.${e}`,{bold:!0}),b("A32","Situazione patrimoniale",{bold:!0,border:!0}),b("B32","valori di fine periodo",{bold:!0,border:!0});let no=[[33,"Saldo banca","C10",x.A.banca.c],[34,"+ Saldo economato","C11",x.A.economato.c],[35,"+ Saldo cassa","C12",x.A.cassa.c],[36,"+ Investimenti in titoli e altri conti","C13",x.A.altri.c]];for(let[m,A,E,B]of no)b(`A${m}`,A,{border:!0}),b(`B${m}`,j(E,B),{eur:!0,border:!0});b("A37","Patrimonio liquido (totale)",{bold:!0,border:!0}),b("B37",j("SUM(B33:B36)",x.liquido),{eur:!0,bold:!0,border:!0});let io=[[38,"+ Fondo accantonamento auto","E19",x.fondoAuto.e],[39,"+ Fondo di solidariet\xE0","E20",x.fondoSol.e],[40,"+ Crediti","C23",x.crediti.c],[41,"- Debiti","C24",x.debiti.c]];for(let[m,A,E,B]of io)b(`A${m}`,A,{border:!0}),b(`B${m}`,j(E,B),{eur:!0,border:!0});return b("A43","Totale patrimonio",{bold:!0,border:!0}),b("B43",j("B37+B38+B39+B40-B41",x.totale),{eur:!0,bold:!0,border:!0}),b("A45","Quadro D: natura del patrimonio",{bold:!0}),b("A47","Patrimonio personale composto da:",{bold:!0}),b("D47",j("D48+D49",x.D.personale),{eur:!0,bold:!0}),b("A48","a. Fondo di solidariet\xE0"),b("D48",j("E20",x.D.solidarieta),{eur:!0}),b("A49","b. Somme di natura personale detenute al 31.12 su conti diversi dal fondo di solidariet\xE0",{wrap:!0}),b("D49",x.D.personaliAltri,{eur:!0,input:!0}),b("A50","Patrimonio della Fraternit\xE0 dato in amministrazione composto da:",{bold:!0,wrap:!0}),b("D50",j("B43-D47",x.D.fraternita),{eur:!0,bold:!0}),b("A51","a. patrimonio liquido netto"),b("D51",j("B37-D49",x.D.liquidoNetto),{eur:!0}),b("A52","b. fondo accantonamento auto"),b("D52",j("B38",x.D.auto),{eur:!0}),b("A53","c. saldo crediti debiti"),b("D53",j("B40-B41",x.D.creditiDebiti),{eur:!0}),b("A55","Quadro E: Varie e commenti",{bold:!0}),b("A57","1. Fondo comune della fraternit\xE0",{bold:!0}),b("B57","attuale",{bold:!0}),b("C57","proposta per l'anno prossimo",{bold:!0,wrap:!0}),b("A58","Quota mensile"),b("B58",Number(yt.fcAtt)||null,{eur:!0,input:!0}),b("C58",Number(yt.fcProp)||null,{eur:!0,input:!0}),b("A60","2. Quota annuale di accantonamento auto proposta per l'anno prossimo e da approvare",{wrap:!0}),b("C60",Number(yt.accProp)||null,{eur:!0,input:!0}),b("A62","Estremi conto corrente 1:",{bold:!0}),b("D62","Estremi conto corrente 2:",{bold:!0}),[["intestato a","Int"],["presso la banca","Banca"],["IBAN","Iban"]].forEach(([m,A],E)=>{b(`A${63+E}`,m+": "+(yt["cc1"+A]||""),{input:!0}),b(`D${63+E}`,m+": "+(yt["cc2"+A]||""),{input:!0})}),b("A69","Altre note in riferimento alle voci di entrata e di uscita del consuntivo attuale e al preventivo per il prossimo anno",{bold:!0,wrap:!0}),Dt.mergeCells("A70:E78"),b("A70",yt.note||"",{wrap:!0,input:!0}),Dt.getRow(9).height=32,Dt.getRow(18).height=45,Dt.getRow(22).height=32,n.worksheets.forEach((m,A)=>{m.orderNo=A}),n}async function Na(t,e,a=null){let n=await(await xo(t,e,a)).xlsx.writeBuffer(),c=(gt(t).name||"rendiconto").replace(/[^\p{L}\d ._-]/gu,"").trim().replace(/\s+/g,"_"),r=a?"_"+k(t.accounts).filter(s=>a.has(s.id)).map(s=>s.name.replace(/[^\p{L}\d]/gu,"")).join("-").slice(0,40):"";return{buffer:n,fileName:`Rendiconto_${e}_Preventivo_${e+1}_${c}${r}.xlsx`}}var{SECTIONS:st,ACCOUNT_KINDS:Pa,FREQS:ea,live:C,byId:G,upsert:tt,remove:Ee,uid:Pt,round2:J,todayStr:U,parseAmount:ct}=$e,Co="10percento";function _a(){return new Promise((t,e)=>{let a=indexedDB.open(Co,1);a.onupgradeneeded=()=>a.result.createObjectStore("kv"),a.onsuccess=()=>t(a.result),a.onerror=()=>e(a.error)})}async function ko(t){let e=await _a();return new Promise((a,o)=>{let n=e.transaction("kv").objectStore("kv").get(t);n.onsuccess=()=>a(n.result),n.onerror=()=>o(n.error)})}async function Ga(t,e){let a=await _a();return new Promise((o,n)=>{let i=a.transaction("kv","readwrite");i.objectStore("kv").put(e,t),i.oncomplete=()=>o(),i.onerror=()=>n(i.error)})}var d=null,p={view:"home",month:U().slice(0,7),myear:Number(U().slice(0,4)),mperiod:"month",homeDir:"uscita",ftype:"all",facc:"",fq:"",fcat:"",year:null,rtab:"rend",sync:"off",syncMsg:""},Oa=null,Ba=null;function ee(){clearTimeout(Oa),Oa=setTimeout(()=>Ga("state",d).catch(t=>y("Errore nel salvataggio: "+t.message)),150),V()&&(clearTimeout(Ba),Ba=setTimeout(()=>kt(!1),4e3))}function z(){ee(),S()}var Eo=new Intl.NumberFormat("it-IT",{style:"currency",currency:"EUR",useGrouping:"always"}),h=t=>Eo.format(t||0),g=t=>String(t??"").replace(/[&<>"']/g,e=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[e]),ta=t=>new Date(t+"-15T12:00:00").toLocaleDateString("it-IT",{month:"long",year:"numeric"}),zo=t=>new Date(t+"T12:00:00").toLocaleDateString("it-IT",{weekday:"long",day:"numeric",month:"long"}),Et=t=>t?new Date(t+"T12:00:00").toLocaleDateString("it-IT",{day:"numeric",month:"short"}):"",at=()=>gt(d),lt=()=>C(d.accounts).filter(t=>!t.archived).sort((t,e)=>(t.order??0)-(e.order??0)),mt=t=>d.accounts.find(e=>e.id===t),Y=t=>d.categories.find(e=>e.id===t),ft=()=>localStorage.getItem("10p-client-id")||window.APP_CONFIG&&window.APP_CONFIG.googleClientId||"",jt=()=>C(d.transactions).filter(t=>t.status==="pending");function Ke(t){let e=t==="entrata";return pe(d).filter(a=>st[(vt(d,a.id)||a).section].income===e).sort((a,o)=>(a.order??0)-(o.order??0))}function ae(t,e){let a=pe(d),o=Y(e);o&&!a.includes(o)&&a.push(o);let n=t==="entrata",i=l=>st[(vt(d,l.id)||l).section].income,c=l=>`<option value="${l.id}" ${l.id===e?"selected":""}>${g(l.icon||"")} ${g(l.name)}</option>`,r=(l,f)=>(l.order??0)-(f.order??0),s=a.filter(l=>i(l)===n).sort(r),u=a.filter(l=>i(l)!==n).sort(r);return`<option value="">\u2014 scegli la categoria \u2014</option><optgroup label="${n?"Entrate":"Uscite"}">${s.map(c).join("")}</optgroup>
+    <optgroup label="${n?"Uscite (per un rimborso)":"Entrate (per una restituzione)"}">${u.map(c).join("")}</optgroup>`}function et(t,{exclude:e,allowEmpty:a,label:o="\u2014 scegli il conto \u2014"}={}){return(a?`<option value="">${o}</option>`:"")+lt().filter(n=>n.id!==e).map(n=>`<option value="${n.id}" ${n.id===t?"selected":""}>${g(n.name)}</option>`).join("")}var qa;function y(t,e,a="Annulla",o){document.querySelector(".toast")?.remove();let n=document.createElement("div");n.className="toast",n.innerHTML=`<span>${g(t)}</span>${e?`<button>${g(a)}</button>`:""}`,e&&(n.querySelector("button").onclick=()=>{e(),n.remove()}),document.body.appendChild(n),clearTimeout(qa),qa=setTimeout(()=>n.remove(),o||(e?6e3:3500))}function _t(t,e){W();let a=document.createElement("div");a.className="sheet-back",a.innerHTML=`<div class="sheet" role="dialog"><div class="grab"></div>${t}</div>`,a.addEventListener("click",o=>{o.target===a&&W()}),document.body.appendChild(a),document.body.style.overflow="hidden",e&&e(a.querySelector(".sheet"))}function W(){document.querySelector(".sheet-back")?.remove(),document.body.style.overflow=""}var Wa={banca:"\u{1F3E6}",cassa:"\u{1F4B6}",carta:"\u{1F4B3}",altri:"\u{1F4F2}",economato:"\u{1F4D2}"};function Ja(t){if(t.type==="giroconto")return"Giroconto";if(t.type==="rettifica")return"Rettifica del saldo";let e=Y(t.categoryId);return e?e.name:"Da classificare"}function Do(t){return t.type==="giroconto"?"\u{1F501}":t.type==="rettifica"?"\u2696\uFE0F":Y(t.categoryId)?.icon||(t.type==="entrata"?"\u2795":"\u2796")}function To(t){let e=[];return t.note?e.push(t.note):t.bankText&&e.push(t.bankText.split(" \u2014 ")[0].replace(/\s+/g," ").slice(0,60)),t.type==="giroconto"?e.push(`${mt(t.accountId)?.name||"?"} \u2192 ${mt(t.toAccountId)?.name||"?"}`):e.push(mt(t.accountId)?.name||""),e.filter(Boolean).join(" \xB7 ")}function Mo(t,{showDate:e=!0}={}){let a=t.type==="entrata"?"in":t.type==="uscita"?"out":"muted",o=t.type==="entrata"?"+":t.type==="uscita"?"\u2212":"",n=t.amount;return t.type==="rettifica"&&(o=t.amount>=0?"+":"\u2212",n=Math.abs(t.amount)),`<button class="item" data-a="editTx" data-id="${t.id}">
+    <span class="ic">${Do(t)}</span>
+    <span class="tx"><div class="t">${g(Ja(t))} ${t.status==="pending"?'<span class="badge">da confermare</span>':""}${t.recurringId?' <span class="badge grey">ricorrente</span>':""}</div>
+    <div class="s">${g(To(t))}</div></span>
+    <span class="amt ${a}">${o}${h(n)}${e?`<small>${Et(t.date)}</small>`:""}</span>
+  </button>`}function Ya(t){let e="",a="",o=!1;for(let n of t)n.date!==a&&(o&&(e+="</div>"),a=n.date,e+=`<div class="day">${zo(a)}</div><div class="list">`,o=!0),e+=Mo(n,{showDate:!1});return e+(o?"</div>":"")}var La=()=>document.getElementById("app");function S(){if(!d||!C(d.prefs).length){La().innerHTML=tn();return}let e={home:Ra,movimenti:Bo,inbox:qo,rendiconto:Fo,altro:Wo,ricorrenti:Yo,importa:Ho,conti:Ko,categorie:Xo,drive:Zo,profilo:Jo}[p.view]||Ra,a=window.scrollY,o=p.keepScroll;p.keepScroll=!1,La().innerHTML=No()+`<main>${e()}</main>`+Oo(),o&&window.scrollTo(0,a)}var Ha=["ricorrenti","importa","categorie","drive","profilo","inbox"];function No(){let t={home:ta(U().slice(0,7)).replace(/^./,o=>o.toUpperCase()),movimenti:"Movimenti",inbox:"Da confermare",rendiconto:"Rendiconto",altro:"Altro",ricorrenti:"Ricorrenti",importa:"Importa movimenti",conti:"Conti",categorie:"Categorie",drive:"Google Drive e copie",profilo:"Dati personali"},e=Ha.includes(p.view),a="";if(ft()){let o={ok:["\u2601\uFE0E \u2713","sync-ok","Sincronizzato"],need:["\u2601\uFE0E Sincronizza","sync-need","Tocca per sincronizzare"],busy:["\u2601\uFE0E \u2026","","Sincronizzazione in corso"],err:["\u2601\uFE0E !","sync-err",p.syncMsg],off:["\u2601\uFE0E","sync-need","Collega Google Drive"]},[n,i,c]=o[p.sync]||o.off;a=`<button class="iconbtn ${i}" data-a="syncNow" title="${g(c)}">${n}</button>`}return`<div class="top">${e?'<button class="iconbtn" data-a="go" data-v="altro" aria-label="Indietro">\u2039</button>':""}
+    <h1>${t[p.view]||"10%"}</h1>${a}</div>`}function Oo(){let t=jt().length,e=n=>p.view===n||n==="altro"&&Ha.includes(p.view),a=(n,i,c)=>`<button class="${e(n)?"on":""}" data-a="go" data-v="${n}"><span class="i">${i}</span>${c}${n==="altro"&&t?`<span class="dot">${t}</span>`:""}</button>`;return`${["home","movimenti","conti"].includes(p.view)?'<button class="fab" data-a="newTx" aria-label="Nuovo movimento">+</button>':""}
+  <nav class="tabs"><div class="inner">${a("home","\u2302","Home")}${a("movimenti","\u2630","Movimenti")}${a("conti","\u{1F3E6}","Conti")}${a("rendiconto","\u25A4","Rendiconto")}${a("altro","\u22EF","Altro")}</div></nav>`}function Qa(t){let e=0,a=0,o={},n={};for(let i of t){let c=Ot(d,i);c&&(rt(d,i.categoryId)?(e+=c,o[i.categoryId]=(o[i.categoryId]||0)+c):(a+=c,n[i.categoryId]=(n[i.categoryId]||0)+c))}return{ent:J(e),usc:J(a),inC:o,outC:n}}function Va(t,{month:e,year:a}){let o=Object.entries(t).filter(([,i])=>Math.abs(i)>=.005).sort((i,c)=>c[1]-i[1]);if(!o.length)return'<p class="small muted" style="margin:6px 0 0">Nessun movimento.</p>';let n=Math.max(...o.map(i=>i[1]),1);return o.map(([i,c])=>{let r=Y(i)||{};return`<button class="catbar" data-a="catTx" data-id="${i}" data-m="${e||""}" data-y="${a||""}"><div class="row between small"><span>${g(r.icon||"")} ${g(r.name||"?")}</span><b>${h(c)}</b></div><div class="bar"><i style="width:${Math.max(2,c/n*100)}%"></i></div></button>`}).join("")}function Ra(){let t=U(),e=t.slice(0,7),a=C(d.transactions).filter(f=>f.status==="ok"&&f.date.startsWith(e)),{ent:o,usc:n,inC:i,outC:c}=Qa(a),r=p.homeDir==="entrata"?"entrata":"uscita",s=r==="uscita",u=a.filter(f=>f.type===r).sort((f,v)=>v.date.localeCompare(f.date)||v.updatedAt-f.updatedAt),l=C(d.recurrings).filter(f=>!f.paused).map(f=>({r:f,d:ge(f)})).filter(f=>f.d&&At(t,f.d)<=31).sort((f,v)=>f.d.localeCompare(v.d));return`
   <div class="card">
-    <h2 style="text-transform:none;font-size:15px;color:var(--ink)">${monthName(ym)}</h2>
-    <div class="grid3"><div><span class="small muted">Entrate</span><b class="in">${money(ent)}</b></div><div><span class="small muted">Uscite</span><b class="out">${money(usc)}</b></div><div><span class="small muted">Differenza</span><b>${money(ent - usc)}</b></div></div>
+    <div class="grid3"><div><span class="small muted">Entrate</span><b class="in">${h(o)}</b></div><div><span class="small muted">Uscite</span><b class="out">${h(n)}</b></div><div><span class="small muted">Differenza</span><b>${h(o-n)}</b></div></div>
   </div>
-  ${top.length ? `<div class="card"><h2>Dove vanno le uscite del mese</h2>${top.map(([id, v]) => { const c = cat(id); return `<div style="margin:8px 0"><div class="row between small"><span>${c.icon || ''} ${esc(c.name)}</span><b>${money(v)}</b></div><div class="bar"><i style="width:${Math.max(2, v / max * 100)}%"></i></div></div>`; }).join('')}</div>` : ''}
-  ${soon.length ? `<div class="section-title">In arrivo</div><div class="list">${soon.map(({ r, d }) => `<button class="item" data-a="editRec" data-id="${r.id}"><span class="ic">${r.type === 'giroconto' ? '🔁' : cat(r.categoryId)?.icon || '🔄'}</span><span class="tx"><div class="t">${esc(r.name)}</div><div class="s">${d === today ? 'oggi' : shortDate(d)} · ${esc(FREQS[r.freq]?.label || '')}</div></span><span class="amt">${r.variable ? '≈ ' : ''}${money(r.amount)}</span></button>`).join('')}</div>` : ''}
-  <div class="section-title">Ultimi movimenti</div>
-  ${recent.length ? `<div class="list">${recent.map(t => txRow(t)).join('')}</div>` : `<div class="card empty">Ancora nessun movimento.<br>Tocca <b>+</b> per inserirne uno, oppure importa un estratto conto da <b>Altro</b>.</div>`}`;
-}
-
-// ---------- Movimenti ----------
-function viewMovimenti() {
-  let list = live(S.transactions);
-  let head;
-  if (ui.fcat) {
-    const c = cat(ui.fcat);
-    const ids = new Set([ui.fcat, ...live(S.categories).filter(x => x.parentId === ui.fcat).map(x => x.id)]);
-    list = list.filter(t => ids.has(t.categoryId) && t.date.startsWith(String(ui.fyear)));
-    head = `<div class="monthnav"><button class="btn ghost" data-a="clearCat">‹ Tutti</button><b>${esc(c?.icon || '')} ${esc(c?.name || '')} · ${ui.fyear}</b><span></span></div>`;
-  } else {
-    list = list.filter(t => t.date.startsWith(ui.month));
-    head = `<div class="monthnav"><button class="iconbtn" data-a="month" data-d="-1">‹</button><b>${monthName(ui.month)}</b><button class="iconbtn" data-a="month" data-d="1">›</button></div>`;
-  }
-  if (ui.ftype !== 'all') list = list.filter(t => t.type === ui.ftype);
-  if (ui.facc) list = list.filter(t => t.accountId === ui.facc || t.toAccountId === ui.facc);
-  if (ui.fq) {
-    const q = ui.fq.toLowerCase();
-    list = list.filter(t => [t.note, t.bankText, txTitle(t), String(t.amount).replace('.', ',')].join(' ').toLowerCase().includes(q));
-  }
-  list.sort((a, b) => b.date.localeCompare(a.date) || (b.updatedAt - a.updatedAt));
-  let ent = 0, usc = 0;
-  for (const t of list) if (t.status === 'ok') { if (t.type === 'entrata') ent += t.amount; else if (t.type === 'uscita') usc += t.amount; }
-  const chip = (v, l) => `<button class="${ui.ftype === v ? 'on' : ''}" data-a="ftype" data-v="${v}">${l}</button>`;
-  let html = head + `<input class="i search" type="search" placeholder="Cerca (descrizione, importo…)" value="${esc(ui.fq)}" data-on="fq">
-    <div class="chips">${chip('all', 'Tutti')}${chip('uscita', 'Uscite')}${chip('entrata', 'Entrate')}${chip('giroconto', 'Giroconti')}
-    <select class="i" style="width:auto;padding:5px 10px;border-radius:999px" data-on="facc"><option value="">Tutti i conti</option>${accOptions(ui.facc)}</select></div>
-    <div class="row small muted" style="margin:0 4px 6px;gap:14px"><span>Entrate <b class="in">${money(ent)}</b></span><span>Uscite <b class="out">${money(usc)}</b></span></div>`;
-  if (!list.length) return html + `<div class="card empty">Nessun movimento.</div>`;
-  let day = '';
-  let open = false;
-  for (const t of list) {
-    if (t.date !== day) { if (open) html += '</div>'; day = t.date; html += `<div class="day">${dayName(day)}</div><div class="list">`; open = true; }
-    html += txRow(t, { showDate: false });
-  }
-  return html + (open ? '</div>' : '');
-}
-
-// ---------- Da confermare ----------
-function viewInbox() {
-  const list = pendingTx().sort((a, b) => b.date.localeCompare(a.date));
-  if (!list.length) return `<div class="card empty">Niente da confermare. 👍<br><span class="small">Qui arrivano i movimenti importati dagli estratti conto e i ricorrenti che chiedono conferma.</span></div>`;
-  const ready = list.filter(isComplete);
-  return `<div class="card small">Controlla la categoria proposta e conferma. Quando correggi una categoria, 10% se la ricorda per le volte successive.</div>
-  ${ready.length ? `<button class="btn block" data-a="confirmAll" style="margin-bottom:14px">Conferma tutti quelli completi (${ready.length})</button>` : ''}
-  ${list.map(t => inboxCard(t)).join('')}`;
-}
-function isComplete(t) {
-  if (t.type === 'giroconto') return !!(t.accountId && t.toAccountId && t.accountId !== t.toAccountId);
-  return !!(t.categoryId && t.accountId);
-}
-function inboxCard(t) {
-  const sign = t.type === 'entrata' ? '+' : t.type === 'uscita' ? '−' : '';
-  const cls = t.type === 'entrata' ? 'in' : t.type === 'uscita' ? 'out' : '';
-  const fixedAcc = t.importAccountId || t.accountId;
-  let ctl;
-  if (t.type === 'giroconto') {
-    const isIn = t.importDir === 'in';
-    const otherId = isIn ? t.accountId : t.toAccountId;
-    ctl = `<div class="small muted" style="grid-column:1/-1">${isIn ? 'Arriva su' : 'Esce da'} <b>${esc(acc(fixedAcc)?.name || '?')}</b>, ${isIn ? 'proviene da' : 'va a'}:</div>
-      <select class="i" data-a="inGiroAcc" data-id="${t.id}">${accOptions(otherId, { exclude: fixedAcc, allowEmpty: true, label: '— scegli l\'altro conto —' })}</select>`;
-  } else {
-    ctl = `<select class="i" data-a="inCat" data-id="${t.id}">${catOptions(t.type, t.categoryId)}</select>`;
-  }
-  return `<div class="inbox-card">
-    <div class="row between"><b>${shortDate(t.date)} · ${esc(t.type === 'giroconto' ? 'Giroconto' : (t.recurringId ? t.note : acc(t.accountId)?.name || ''))}</b><b class="${cls}">${sign}${money(t.amount)}</b></div>
-    <div class="bank">${esc(t.bankText || t.note || '')}${t.suggested ? ` <span class="badge grey">${esc(t.suggested)}</span>` : ''}</div>
-    <div class="ctl">${ctl}<button class="btn small" data-a="confirmOne" data-id="${t.id}" ${isComplete(t) ? '' : 'disabled'}>Conferma</button></div>
+  <div class="card">
+    <div class="monthnav" style="margin-bottom:4px"><button class="iconbtn" data-a="homeDir" aria-label="Cambia">\u2039</button>
+      <b class="${s?"out":"in"}" style="text-transform:none">${s?"Uscite":"Entrate"} per categoria</b>
+      <button class="iconbtn" data-a="homeDir" aria-label="Cambia">\u203A</button></div>
+    ${Va(s?c:i,{month:e})}
+  </div>
+  <div class="section-title">${s?"Uscite":"Entrate"} del mese</div>
+  ${u.length?Ya(u):`<div class="card empty">Nessuna ${s?"uscita":"entrata"} questo mese.<br><span class="small">Tocca <b>+</b> per inserire un movimento.</span></div>`}
+  ${l.length?`<div class="section-title">In arrivo <span style="text-transform:none;font-weight:400">\xB7 non ancora contati</span></div><div class="list">${l.map(({r:f,d:v})=>`<button class="item" data-a="editRec" data-id="${f.id}" style="opacity:.75"><span class="ic">${f.type==="giroconto"?"\u{1F501}":Y(f.categoryId)?.icon||"\u{1F504}"}</span><span class="tx"><div class="t">${g(f.name)}</div><div class="s">${v===t?"oggi":Et(v)} \xB7 ${g(ea[f.freq]?.label||"")}</div></span><span class="amt">${f.variable?"\u2248 ":""}${h(f.amount)}</span></button>`).join("")}</div>`:""}`}function Bo(){let t=p.mperiod==="year",e=t?String(p.myear):p.month,a=C(d.transactions).filter(l=>l.date.startsWith(e));if(p.ftype!=="all"&&(a=a.filter(l=>l.type===p.ftype)),p.facc&&(a=a.filter(l=>l.accountId===p.facc||l.toAccountId===p.facc)),p.fcat&&(a=a.filter(l=>l.categoryId===p.fcat)),p.fq){let l=p.fq.toLowerCase();a=a.filter(f=>[f.note,f.bankText,Ja(f),String(f.amount).replace(".",",")].join(" ").toLowerCase().includes(l))}a.sort((l,f)=>f.date.localeCompare(l.date)||f.updatedAt-l.updatedAt);let o=0,n=0;for(let l of a)l.status==="ok"&&(l.type==="entrata"?o+=l.amount:l.type==="uscita"&&(n+=l.amount));let i=(l,f)=>`<button class="${p.ftype===l?"on":""}" data-a="ftype" data-v="${l}">${f}</button>`,c=(l,f)=>`<button class="${p.mperiod===l?"on":""}" data-a="mperiod" data-v="${l}">${f}</button>`,r=p.fcat?Y(p.fcat):null,s=p.facc?mt(p.facc):null,u=`<div class="seg">${c("month","Mese")}${c("year","Anno")}</div>
+    <div class="monthnav"><button class="iconbtn" data-a="month" data-d="-1">\u2039</button><b>${t?p.myear:ta(p.month)}</b><button class="iconbtn" data-a="month" data-d="1">\u203A</button></div>
+    ${s?`<div class="chips"><button class="on" data-a="clearAcc">${Wa[s.kind]||""} ${g(s.name)} \xB7 saldo ${h(ht(d,U())[s.id]||0)} \u2715</button></div>`:""}
+    <input class="i search" type="search" placeholder="Cerca (descrizione, importo\u2026)" value="${g(p.fq)}" data-on="fq">
+    <div class="chips">${i("all","Tutti")}${i("uscita","Uscite")}${i("entrata","Entrate")}${i("giroconto","Giroconti")}</div>
+    <div class="row" style="gap:8px;margin-bottom:8px">
+      <select class="i" style="flex:1;padding:8px 10px" data-on="fcat"><option value="">Tutte le categorie</option>${ae(p.ftype==="entrata"?"entrata":"uscita",p.fcat).replace('<option value="">\u2014 scegli la categoria \u2014</option>',"")}</select>
+      ${s?"":`<select class="i" style="flex:1;padding:8px 10px" data-on="facc"><option value="">Tutti i conti</option>${et(p.facc)}</select>`}
+    </div>
+    <div class="card" style="padding:10px 14px">${r?`<div class="small muted">${g(r.icon||"")} ${g(r.name)} \xB7 ${t?p.myear:ta(p.month)}</div>`:""}
+      <div class="row" style="gap:18px"><span class="small">Entrate <b class="in">${h(o)}</b></span><span class="small">Uscite <b class="out">${h(n)}</b></span><span class="small muted">${a.length} movimenti</span></div></div>`;if(t&&!r&&!p.fq){let l=Qa(a.filter(v=>v.status==="ok")),f=p.ftype!=="entrata";u+=`<div class="card"><h2>${f?"Uscite":"Entrate"} ${p.myear} per categoria</h2>${Va(f?l.outC:l.inC,{year:p.myear})}</div>`}return a.length?u+Ya(a):u+'<div class="card empty">Nessun movimento.</div>'}function qo(){let t=jt().sort((a,o)=>o.date.localeCompare(a.date));if(!t.length)return'<div class="card empty">Niente da confermare. \u{1F44D}<br><span class="small">Qui arrivano i movimenti importati dagli estratti conto e i ricorrenti che chiedono conferma.</span></div>';let e=t.filter(ke);return`<div class="card small">Controlla la categoria proposta e conferma. Quando correggi una categoria, 10% se la ricorda per le volte successive.</div>
+  ${e.length?`<button class="btn block" data-a="confirmAll" style="margin-bottom:14px">Conferma tutti quelli completi (${e.length})</button>`:""}
+  ${t.map(a=>Lo(a)).join("")}`}function ke(t){return t.type==="giroconto"?!!(t.accountId&&t.toAccountId&&t.accountId!==t.toAccountId):!!(t.categoryId&&t.accountId)}function Lo(t){let e=t.type==="entrata"?"+":t.type==="uscita"?"\u2212":"",a=t.type==="entrata"?"in":t.type==="uscita"?"out":"",o=t.importAccountId||t.accountId,n;if(t.type==="giroconto"){let i=t.importDir==="in",c=i?t.accountId:t.toAccountId;n=`<div class="small muted" style="grid-column:1/-1">${i?"Arriva su":"Esce da"} <b>${g(mt(o)?.name||"?")}</b>, ${i?"proviene da":"va a"}:</div>
+      <select class="i" data-a="inGiroAcc" data-id="${t.id}">${et(c,{exclude:o,allowEmpty:!0,label:"\u2014 scegli l'altro conto \u2014"})}</select>`}else n=`<select class="i" data-a="inCat" data-id="${t.id}">${ae(t.type,t.categoryId)}</select>`;return`<div class="inbox-card">
+    <div class="row between"><b>${Et(t.date)} \xB7 ${g(t.type==="giroconto"?"Giroconto":t.recurringId?t.note:mt(t.accountId)?.name||"")}</b><b class="${a}">${e}${h(t.amount)}</b></div>
+    <div class="bank">${g(t.bankText||t.note||"")}${t.suggested?` <span class="badge grey">${g(t.suggested)}</span>`:""}</div>
+    <div class="ctl">${n}<button class="btn small" data-a="confirmOne" data-id="${t.id}" ${ke(t)?"":"disabled"}>Conferma</button></div>
     <div class="btns acts">
-      <button class="btn ghost small" data-a="inType" data-id="${t.id}" data-v="${t.type === 'giroconto' ? (t.importDir === 'in' ? 'entrata' : 'uscita') : 'giroconto'}">${t.type === 'giroconto' ? 'Non è un giroconto' : 'È un giroconto'}</button>
+      <button class="btn ghost small" data-a="inType" data-id="${t.id}" data-v="${t.type==="giroconto"?t.importDir==="in"?"entrata":"uscita":"giroconto"}">${t.type==="giroconto"?"Non \xE8 un giroconto":"\xC8 un giroconto"}</button>
       <button class="btn ghost small" data-a="editTx" data-id="${t.id}">Modifica / dividi</button>
       <button class="btn danger small" data-a="delTx" data-id="${t.id}">Elimina</button>
-    </div></div>`;
-}
-
-// ---------- Rendiconto ----------
-function years() {
-  const cur = Number(todayStr().slice(0, 4));
-  // anche l'anno prossimo, per compilarne il preventivo in anticipo
-  const ys = new Set([prefs().startYear, cur, cur + 1]);
-  for (const t of live(S.transactions)) ys.add(Number(t.date.slice(0, 4)));
-  return [...ys].filter(Boolean).sort();
-}
-// conti esclusi dal rendiconto (salvati su questo dispositivo; i conti nuovi sono inclusi)
-function rExcluded() {
-  if (!ui.rexcl) { try { ui.rexcl = new Set(JSON.parse(localStorage.getItem('10p-rexcl') || '[]')); } catch { ui.rexcl = new Set(); } }
-  return ui.rexcl;
-}
-function rAccs() {
-  const ex = rExcluded();
-  const all = live(S.accounts);
-  if (!all.some(a => ex.has(a.id))) return null;
-  return new Set(all.filter(a => !ex.has(a.id)).map(a => a.id));
-}
-function accChips() {
-  const ex = rExcluded();
-  const list = live(S.accounts).filter(a => !a.archived || !ex.has(a.id)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  const allOn = !list.some(a => ex.has(a.id));
-  return `<div class="chips noprint" style="flex-wrap:wrap;margin-bottom:6px"><button class="${allOn ? 'on' : ''}" data-a="raccAll">Tutti i conti</button>${list.map(a =>
-    `<button class="${ex.has(a.id) ? '' : 'on'}" data-a="racc" data-id="${a.id}">${ex.has(a.id) ? '' : '✓ '}${esc(a.name)}</button>`).join('')}</div>`;
-}
-
-function viewRendiconto() {
-  const year = ui.year || Math.max(prefs().startYear, Number(todayStr().slice(0, 4)));
-  ui.year = year;
-  const tab = (v, l) => `<button class="${ui.rtab === v ? 'on' : ''}" data-a="rtab" data-v="${v}">${l}</button>`;
-  const sel = rAccs();
-  const pend = pendingTx().filter(t => t.date.startsWith(String(year)) && (!sel || sel.has(t.accountId) || sel.has(t.toAccountId))).length;
-  let html = `<div class="row between noprint" style="margin-bottom:10px"><select class="i" style="width:auto" data-on="year">${years().map(y => `<option ${y === year ? 'selected' : ''}>${y}</option>`).join('')}</select>
+    </div></div>`}function Ro(){let t=Number(U().slice(0,4)),e=new Set([at().startYear,t,t+1]);for(let a of C(d.transactions))e.add(Number(a.date.slice(0,4)));return[...e].filter(Boolean).sort()}function aa(){if(!p.rexcl)try{p.rexcl=new Set(JSON.parse(localStorage.getItem("10p-rexcl")||"[]"))}catch{p.rexcl=new Set}return p.rexcl}function zt(){let t=aa(),e=C(d.accounts);return e.some(a=>t.has(a.id))?new Set(e.filter(a=>!t.has(a.id)).map(a=>a.id)):null}function Uo(){let t=aa(),e=C(d.accounts).filter(o=>!o.archived||!t.has(o.id)).sort((o,n)=>(o.order??0)-(n.order??0));return`<div class="chips noprint" style="flex-wrap:wrap;margin-bottom:6px"><button class="${!e.some(o=>t.has(o.id))?"on":""}" data-a="raccAll">Tutti i conti</button>${e.map(o=>`<button class="${t.has(o.id)?"":"on"}" data-a="racc" data-id="${o.id}">${t.has(o.id)?"":"\u2713 "}${g(o.name)}</button>`).join("")}</div>`}function Fo(){let t=p.year||Math.max(at().startYear,Number(U().slice(0,4)));p.year=t;let e=(i,c)=>`<button class="${p.rtab===i?"on":""}" data-a="rtab" data-v="${i}">${c}</button>`,a=zt(),o=jt().filter(i=>i.date.startsWith(String(t))&&(!a||a.has(i.accountId)||a.has(i.toAccountId))).length,n=`<div class="row between noprint" style="margin-bottom:10px"><select class="i" style="width:auto" data-on="year">${Ro().map(i=>`<option ${i===t?"selected":""}>${i}</option>`).join("")}</select>
     <button class="btn small" data-a="export">Excel per l'economo</button></div>
-    <p class="small muted noprint" style="margin:-4px 2px 10px">Il file contiene il rendiconto ${year} e il preventivo ${year + 1}.</p>
-    ${ui.rtab !== 'prev' ? accChips() : ''}
-    ${ui.rtab !== 'prev' && rAccs() ? `<div class="warn-box small noprint">Stai vedendo solo alcuni conti: anche il file Excel conterrà solo questi.${ui.rtab === 'nota' ? ' I giroconti con i conti esclusi cambiano i saldi ma non il rendiconto, quindi la verifica del patrimonio può non tornare.' : ''}</div>` : ''}
-    <div class="seg noprint">${tab('rend', 'Rendiconto')}${tab('prev', 'Preventivo')}${tab('nota', 'Nota')}</div>
-    ${pend ? `<div class="warn-box noprint">Ci sono <b>${pend}</b> movimenti del ${year} da confermare: non sono ancora inclusi. <button class="btn ghost small" data-a="go" data-v="inbox">Vai</button></div>` : ''}`;
-  if (ui.rtab === 'prev') html += viewPreventivo(year);
-  else if (ui.rtab === 'nota') html += viewNota(year);
-  else html += viewRendTable(year);
-  return html;
-}
-function viewRendTable(year) {
-  const R = M.rendiconto(S, year, rAccs());
-  const vs = M.voci(S).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  const hasB = vs.some(v => M.budgetFor(S, year, v.id));
-  const block = sec => {
-    const rows = vs.filter(v => v.section === sec && (!v.archived || R.totals[v.id]));
-    return `<tr><th colspan="2">${SECTIONS[sec].label}</th><th class="n">${hasB ? 'Reale' : ''}</th>${hasB ? '<th class="n">Previsto</th>' : ''}</tr>` + rows.map(v => {
-      const val = R.totals[v.id] || 0, b = M.budgetFor(S, year, v.id);
-      const pct = b ? Math.min(100, val / b * 100) : 0;
-      return `<tr class="click" data-a="voceTx" data-id="${v.id}"><td class="code">${esc(v.code)}</td><td>${esc(v.icon || '')} ${esc(v.name)}${b ? `<div class="bar"><i class="${val > b && !SECTIONS[sec].income ? 'over' : ''}" style="width:${pct}%"></i></div>` : ''}</td><td class="n">${val ? money(val) : '<span class="muted">—</span>'}</td>${hasB ? `<td class="n muted small">${b ? money(b) : ''}</td>` : ''}</tr>`;
-    }).join('');
-  };
-  const tot = (l, v, c) => `<tr class="tot"><td></td><td>${l}</td><td class="n ${c}">${money(v)}</td>${hasB ? '<td></td>' : ''}</tr>`;
-  return `<div class="card"><h2>Rendiconto ${year} — ${esc(prefs().name)}</h2>
-    <table class="r">${block('EO')}${block('ES')}${tot('Totale entrate', R.entrate, 'in')}</table></div>
-    <div class="card"><table class="r">${block('UO')}${block('US')}${tot('Totale uscite', R.uscite, 'out')}</table></div>
+    <p class="small muted noprint" style="margin:-4px 2px 10px">Il file contiene il rendiconto ${t} e il preventivo ${t+1}.</p>
+    ${p.rtab!=="prev"?Uo():""}
+    ${p.rtab!=="prev"&&zt()?`<div class="warn-box small noprint">Stai vedendo solo alcuni conti: anche il file Excel conterr\xE0 solo questi.${p.rtab==="nota"?" I giroconti con i conti esclusi cambiano i saldi ma non il rendiconto, quindi la verifica del patrimonio pu\xF2 non tornare.":""}</div>`:""}
+    <div class="seg noprint">${e("rend","Rendiconto")}${e("prev","Preventivo")}${e("nota","Nota")}</div>
+    ${o?`<div class="warn-box noprint">Ci sono <b>${o}</b> movimenti del ${t} da confermare: non sono ancora inclusi. <button class="btn ghost small" data-a="go" data-v="inbox">Vai</button></div>`:""}`;return p.rtab==="prev"?n+=_o(t):p.rtab==="nota"?n+=Go(t):n+=jo(t),n}function jo(t){let e=St(d,t,zt()),a=ot(d).sort((c,r)=>(c.order??0)-(r.order??0)),o=a.some(c=>Z(d,t,c.id)),n=c=>{let r=a.filter(s=>s.section===c&&(!s.archived||e.totals[s.id]));return`<tr><th colspan="2">${st[c].label}</th><th class="n">${o?"Reale":""}</th>${o?'<th class="n">Previsto</th>':""}</tr>`+r.map(s=>{let u=e.totals[s.id]||0,l=Z(d,t,s.id),f=l?Math.min(100,u/l*100):0;return`<tr class="click" data-a="voceTx" data-id="${s.id}"><td class="code">${g(s.code)}</td><td>${g(s.icon||"")} ${g(s.name)}${l?`<div class="bar"><i class="${u>l&&!st[c].income?"over":""}" style="width:${f}%"></i></div>`:""}</td><td class="n">${u?h(u):'<span class="muted">\u2014</span>'}</td>${o?`<td class="n muted small">${l?h(l):""}</td>`:""}</tr>`}).join("")},i=(c,r,s)=>`<tr class="tot"><td></td><td>${c}</td><td class="n ${s}">${h(r)}</td>${o?"<td></td>":""}</tr>`;return`<div class="card"><h2>Rendiconto ${t} \u2014 ${g(at().name)}</h2>
+    <table class="r">${n("EO")}${n("ES")}${i("Totale entrate",e.entrate,"in")}</table></div>
+    <div class="card"><table class="r">${n("UO")}${n("US")}${i("Totale uscite",e.uscite,"out")}</table></div>
     <p class="small muted noprint" style="margin:-4px 4px 12px">Tocca una voce per vedere i suoi movimenti.</p>
-    <div class="card hero"><h2>Avanzo / disavanzo ${year}</h2><div class="big ${R.avanzo < 0 ? 'out' : 'in'}">${money(R.avanzo)}</div></div>
-    <div class="btns noprint"><button class="btn sec" data-a="print">Stampa o salva in PDF</button></div>`;
-}
-function viewPreventivo(year) {
-  const vs = M.voci(S).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  const block = sec => `<tr><th colspan="2">${SECTIONS[sec].label}</th><th class="n">Preventivo</th></tr>` + vs.filter(v => v.section === sec && !v.archived).map(v =>
-    `<tr><td class="code">${esc(v.code)}</td><td>${esc(v.name)}</td><td class="n"><input class="i num" inputmode="decimal" data-a="budget" data-id="${v.id}" value="${M.budgetFor(S, year, v.id) ? String(M.budgetFor(S, year, v.id)).replace('.', ',') : ''}" placeholder="0"></td></tr>`).join('');
-  let te = 0, tu = 0;
-  for (const v of vs) { const b = M.budgetFor(S, year, v.id); if (SECTIONS[v.section].income) te += b; else tu += b; }
-  return `<div class="card small">Qui prepari quanto prevedi di incassare e spendere nel ${year}. All'economo il preventivo ${year} arriva insieme al rendiconto ${year - 1} (scegli il ${year - 1} in alto e tocca «Excel per l'economo»). Durante il ${year}, nel rendiconto, una barra confronta le spese reali con quanto previsto.</div>
-    <div class="btns" style="margin-bottom:12px"><button class="btn sec small" data-a="copyBudget" data-y="${year}">Copia dal consuntivo ${year - 1}</button></div>
-    <div class="card"><table class="r">${block('EO')}${block('ES')}<tr class="tot"><td></td><td>Totale entrate previste</td><td class="n">${money(te)}</td></tr></table></div>
-    <div class="card"><table class="r">${block('UO')}${block('US')}<tr class="tot"><td></td><td>Totale uscite previste</td><td class="n">${money(tu)}</td></tr></table></div>
-    <div class="card hero"><h2>Avanzo previsto</h2><div class="big">${money(te - tu)}</div></div>`;
-}
-function viewNota(year) {
-  const N = M.nota(S, year, rAccs());
-  const f = M.noteFor(S, year).f || {};
-  const inp = (k, ph = '0') => `<input class="i num" inputmode="decimal" data-a="notaNum" data-k="${k}" value="${f[k] != null && f[k] !== '' ? String(f[k]).replace('.', ',') : ''}" placeholder="${ph}">`;
-  const txt = (k, ph = '') => `<input class="i" data-a="notaTxt" data-k="${k}" value="${esc(f[k] || '')}" placeholder="${esc(ph)}">`;
-  const diff = round2(N.variazione - N.avanzo);
-  const okCheck = Math.abs(diff) < 1;
-  return `<div class="card small">Le cifre dei conti si calcolano da sole dai movimenti. Compila solo le caselle: fondi, crediti e debiti, quote proposte e note.</div>
-  <div class="card"><h2>Quadro A — situazione dei conti</h2>
-    <table class="r"><tr><th></th><th class="n">31.12.${year - 1}</th><th class="n">31.12.${year}</th></tr>
-    <tr><td>Saldo banca <span class="small muted">(esclusi i fondi)</span></td><td class="n">${money(N.A.banca.b)}</td><td class="n">${money(N.A.banca.c)}</td></tr>
-    <tr><td>Saldo economato</td><td class="n">${money(N.A.economato.b)}</td><td class="n">${money(N.A.economato.c)}</td></tr>
-    <tr><td>Saldo cassa</td><td class="n">${money(N.A.cassa.b)}</td><td class="n">${money(N.A.cassa.c)}</td></tr>
-    <tr><td>Titoli e altri conti</td><td class="n">${money(N.A.altri.b)}</td><td class="n">${money(N.A.altri.c)}</td></tr>
-    <tr class="tot"><td>Patrimonio liquido</td><td></td><td class="n">${money(N.liquido)}</td></tr></table></div>
-  <div class="card"><h2>Quadro B — fondi</h2>
-    <table class="r"><tr><th></th><th class="n">Al 31.12.${year - 1}</th><th class="n">Accumulato</th><th class="n">Sottratto</th></tr>
-    <tr><td>Fondo accantonamento auto</td><td>${inp('faB')}</td><td>${inp('faC')}</td><td>${inp('faD')}</td></tr>
-    <tr><td>Fondo di solidarietà</td><td>${inp('fsB')}</td><td>${inp('fsC')}</td><td>${inp('fsD')}</td></tr></table>
-    <p class="small muted">Situazione attuale: auto ${money(N.fondoAuto.e)}, solidarietà ${money(N.fondoSol.e)}. Si considerano tenuti sul conto in banca.</p>
+    <div class="card hero"><h2>Avanzo / disavanzo ${t}</h2><div class="big ${e.avanzo<0?"out":"in"}">${h(e.avanzo)}</div></div>
+    ${Po(t)}
+    <div class="btns noprint"><button class="btn sec" data-a="print">Stampa o salva in PDF</button></div>`}function Po(t){let e=U(),a=t<Number(e.slice(0,4)),o=a?`${t}-12-31`:e,n=zt(),i=ht(d,o),c=C(d.accounts).filter(s=>n?n.has(s.id):!0),r=J(c.reduce((s,u)=>s+(i[u.id]||0),0));return`<div class="card"><div class="row between"><h2 style="margin:0">Saldo totale ${a?"al 31 dicembre "+t:"ad oggi"}</h2><b class="${r<0?"out":""}" style="font-size:20px">${h(r)}</b></div>
+    <p class="small muted" style="margin:6px 0 0">${n?"Conti selezionati: "+c.map(s=>g(s.name)).join(", "):"Tutti i conti"}.</p></div>`}function _o(t){let e=ot(d).sort((i,c)=>(i.order??0)-(c.order??0)),a=i=>`<tr><th colspan="2">${st[i].label}</th><th class="n">Preventivo</th></tr>`+e.filter(c=>c.section===i&&!c.archived).map(c=>`<tr><td class="code">${g(c.code)}</td><td>${g(c.name)}</td><td class="n"><input class="i num" inputmode="decimal" data-a="budget" data-id="${c.id}" value="${Z(d,t,c.id)?String(Z(d,t,c.id)).replace(".",","):""}" placeholder="0"></td></tr>`).join(""),o=0,n=0;for(let i of e){let c=Z(d,t,i.id);st[i.section].income?o+=c:n+=c}return`<div class="card small">Qui prepari quanto prevedi di incassare e spendere nel ${t}. All'economo il preventivo ${t} arriva insieme al rendiconto ${t-1} (scegli il ${t-1} in alto e tocca \xABExcel per l'economo\xBB). Durante il ${t}, nel rendiconto, una barra confronta le spese reali con quanto previsto.</div>
+    <div class="btns" style="margin-bottom:12px"><button class="btn sec small" data-a="copyBudget" data-y="${t}">Copia dal consuntivo ${t-1}</button></div>
+    <div class="card"><table class="r">${a("EO")}${a("ES")}<tr class="tot"><td></td><td>Totale entrate previste</td><td class="n">${h(o)}</td></tr></table></div>
+    <div class="card"><table class="r">${a("UO")}${a("US")}<tr class="tot"><td></td><td>Totale uscite previste</td><td class="n">${h(n)}</td></tr></table></div>
+    <div class="card hero"><h2>Avanzo previsto</h2><div class="big">${h(o-n)}</div></div>`}function Go(t){let e=Qt(d,t,zt()),a=xt(d,t).f||{},o=(s,u="0")=>`<input class="i num" inputmode="decimal" data-a="notaNum" data-k="${s}" value="${a[s]!=null&&a[s]!==""?String(a[s]).replace(".",","):""}" placeholder="${u}">`,n=(s,u="")=>`<input class="i" data-a="notaTxt" data-k="${s}" value="${g(a[s]||"")}" placeholder="${g(u)}">`,i=J(e.variazione-e.avanzo),c=Ne(d,t,zt()),r=Math.abs(i)<1||c&&Math.abs(i-c)<1;return`<div class="card small">Le cifre dei conti si calcolano da sole dai movimenti. Compila solo le caselle: fondi, crediti e debiti, quote proposte e note.</div>
+  <div class="card"><h2>Quadro A \u2014 situazione dei conti</h2>
+    <table class="r"><tr><th></th><th class="n">31.12.${t-1}</th><th class="n">31.12.${t}</th></tr>
+    <tr><td>Saldo banca <span class="small muted">(esclusi i fondi)</span></td><td class="n">${h(e.A.banca.b)}</td><td class="n">${h(e.A.banca.c)}</td></tr>
+    <tr><td>Saldo economato</td><td class="n">${h(e.A.economato.b)}</td><td class="n">${h(e.A.economato.c)}</td></tr>
+    <tr><td>Saldo cassa</td><td class="n">${h(e.A.cassa.b)}</td><td class="n">${h(e.A.cassa.c)}</td></tr>
+    <tr><td>Titoli e altri conti</td><td class="n">${h(e.A.altri.b)}</td><td class="n">${h(e.A.altri.c)}</td></tr>
+    <tr class="tot"><td>Patrimonio liquido</td><td></td><td class="n">${h(e.liquido)}</td></tr></table></div>
+  <div class="card"><h2>Quadro B \u2014 fondi</h2>
+    <table class="r"><tr><th></th><th class="n">Al 31.12.${t-1}</th><th class="n">Accumulato</th><th class="n">Sottratto</th></tr>
+    <tr><td>Fondo accantonamento auto</td><td>${o("faB")}</td><td>${o("faC")}</td><td>${o("faD")}</td></tr>
+    <tr><td>Fondo di solidariet\xE0</td><td>${o("fsB")}</td><td>${o("fsC")}</td><td>${o("fsD")}</td></tr></table>
+    <p class="small muted">Situazione attuale: auto ${h(e.fondoAuto.e)}, solidariet\xE0 ${h(e.fondoSol.e)}. Si considerano tenuti sul conto in banca.</p>
     <h2 style="margin-top:14px">Esposizione finanziaria</h2>
-    <table class="r"><tr><th></th><th class="n">31.12.${year - 1}</th><th class="n">31.12.${year}</th></tr>
-    <tr><td>Crediti verso terzi</td><td>${inp('crB')}</td><td>${inp('crC')}</td></tr>
-    <tr><td>Altri debiti verso terzi</td><td>${inp('deB')}</td><td>${inp('deC')}</td></tr>
-    <tr><td class="small muted">+ saldo carte di credito</td><td class="n small">${money(N.carteInizio)}</td><td class="n small">${money(N.carteFine)}</td></tr></table></div>
-  <div class="card"><h2>Quadro C — patrimonio al 31.12.${year}</h2>
-    <table class="r"><tr><td>Patrimonio liquido</td><td class="n">${money(N.liquido)}</td></tr>
-    <tr><td>+ Fondi</td><td class="n">${money(N.fondoAuto.e + N.fondoSol.e)}</td></tr>
-    <tr><td>+ Crediti − Debiti</td><td class="n">${money(N.crediti.c - N.debiti.c)}</td></tr>
-    <tr class="tot"><td>Totale patrimonio</td><td class="n">${money(N.totale)}</td></tr></table>
-    <div class="${okCheck ? 'ok-box' : 'warn-box'} small">${okCheck
-      ? `✓ La variazione del patrimonio (${money(N.variazione)}) coincide con l'avanzo del rendiconto (${money(N.avanzo)}).`
-      : `La variazione del patrimonio (${money(N.variazione)}) non coincide con l'avanzo del rendiconto (${money(N.avanzo)}): differenza ${money(diff)}. Di solito dipende da fondi, crediti o debiti da aggiornare, o da movimenti non ancora confermati.`}</div></div>
-  <div class="card"><h2>Quadro D — natura del patrimonio</h2>
-    <label class="f"><span>Somme di natura personale su conti diversi dal fondo di solidarietà</span>${inp('d49')}</label>
-    <table class="r"><tr><td>Patrimonio personale</td><td class="n">${money(N.D.personale)}</td></tr><tr><td>Patrimonio della Fraternità in amministrazione</td><td class="n">${money(N.D.fraternita)}</td></tr></table></div>
-  <div class="card"><h2>Quadro E — varie</h2>
-    <table class="r"><tr><th>Fondo comune, quota mensile</th><th class="n">Attuale</th><th class="n">Proposta</th></tr><tr><td></td><td>${inp('fcAtt')}</td><td>${inp('fcProp')}</td></tr></table>
-    <label class="f" style="margin-top:10px"><span>Quota annuale di accantonamento auto proposta per l'anno prossimo</span>${inp('accProp')}</label>
-    <div class="row" style="gap:10px;align-items:flex-start"><div style="flex:1"><div class="small muted">Conto corrente 1</div>${txt('cc1Int', 'intestato a')}<div style="height:6px"></div>${txt('cc1Banca', 'presso la banca')}<div style="height:6px"></div>${txt('cc1Iban', 'IBAN')}</div>
-    <div style="flex:1"><div class="small muted">Conto corrente 2</div>${txt('cc2Int', 'intestato a')}<div style="height:6px"></div>${txt('cc2Banca', 'presso la banca')}<div style="height:6px"></div>${txt('cc2Iban', 'IBAN')}</div></div>
-    <label class="f" style="margin-top:12px"><span>Altre note sul consuntivo e sul preventivo</span><textarea class="i" rows="5" data-a="notaTxt" data-k="note">${esc(f.note || '')}</textarea></label></div>`;
-}
-
-// ---------- Altro ----------
-function viewAltro() {
-  const it = (v, i, t, s) => `<button class="item" data-a="go" data-v="${v}"><span class="ic">${i}</span><span class="tx"><div class="t">${t}</div><div class="s">${s}</div></span><span class="muted">›</span></button>`;
-  const nr = live(S.recurrings).length;
-  return `<div class="list">
-    ${it('ricorrenti', '🔄', 'Movimenti ricorrenti', nr ? `${nr} impostati` : 'Abbonamenti, bollette, entrate fisse')}
-    ${it('importa', '📥', 'Importa movimenti', 'Estratti conto, file di un\'altra app, annulla un\'importazione')}
+    <table class="r"><tr><th></th><th class="n">31.12.${t-1}</th><th class="n">31.12.${t}</th></tr>
+    <tr><td>Crediti verso terzi</td><td>${o("crB")}</td><td>${o("crC")}</td></tr>
+    <tr><td>Altri debiti verso terzi</td><td>${o("deB")}</td><td>${o("deC")}</td></tr>
+    <tr><td class="small muted">+ saldo carte di credito</td><td class="n small">${h(e.carteInizio)}</td><td class="n small">${h(e.carteFine)}</td></tr></table></div>
+  <div class="card"><h2>Quadro C \u2014 patrimonio al 31.12.${t}</h2>
+    <table class="r"><tr><td>Patrimonio liquido</td><td class="n">${h(e.liquido)}</td></tr>
+    <tr><td>+ Fondi</td><td class="n">${h(e.fondoAuto.e+e.fondoSol.e)}</td></tr>
+    <tr><td>+ Crediti \u2212 Debiti</td><td class="n">${h(e.crediti.c-e.debiti.c)}</td></tr>
+    <tr class="tot"><td>Totale patrimonio</td><td class="n">${h(e.totale)}</td></tr></table>
+    <div class="${r?"ok-box":"warn-box"} small">${r?`\u2713 La variazione del patrimonio (${h(e.variazione)}) coincide con l'avanzo del rendiconto (${h(e.avanzo)})${c?`, tenendo conto di ${h(c)} di rettifiche dei saldi`:""}.`:`La variazione del patrimonio (${h(e.variazione)}) non coincide con l'avanzo del rendiconto (${h(e.avanzo)}): differenza ${h(i)}${c?`, di cui ${h(c)} di rettifiche dei saldi`:""}. Di solito dipende da fondi, crediti o debiti da aggiornare, o da movimenti non ancora confermati.`}</div></div>
+  <div class="card"><h2>Quadro D \u2014 natura del patrimonio</h2>
+    <label class="f"><span>Somme di natura personale su conti diversi dal fondo di solidariet\xE0</span>${o("d49")}</label>
+    <table class="r"><tr><td>Patrimonio personale</td><td class="n">${h(e.D.personale)}</td></tr><tr><td>Patrimonio della Fraternit\xE0 in amministrazione</td><td class="n">${h(e.D.fraternita)}</td></tr></table></div>
+  <div class="card"><h2>Quadro E \u2014 varie</h2>
+    <table class="r"><tr><th>Fondo comune, quota mensile</th><th class="n">Attuale</th><th class="n">Proposta</th></tr><tr><td></td><td>${o("fcAtt")}</td><td>${o("fcProp")}</td></tr></table>
+    <label class="f" style="margin-top:10px"><span>Quota annuale di accantonamento auto proposta per l'anno prossimo</span>${o("accProp")}</label>
+    <div class="row" style="gap:10px;align-items:flex-start"><div style="flex:1"><div class="small muted">Conto corrente 1</div>${n("cc1Int","intestato a")}<div style="height:6px"></div>${n("cc1Banca","presso la banca")}<div style="height:6px"></div>${n("cc1Iban","IBAN")}</div>
+    <div style="flex:1"><div class="small muted">Conto corrente 2</div>${n("cc2Int","intestato a")}<div style="height:6px"></div>${n("cc2Banca","presso la banca")}<div style="height:6px"></div>${n("cc2Iban","IBAN")}</div></div>
+    <label class="f" style="margin-top:12px"><span>Altre note sul consuntivo e sul preventivo</span><textarea class="i" rows="5" data-a="notaTxt" data-k="note">${g(a.note||"")}</textarea></label></div>`}function Wo(){let t=(r,s,u,l)=>`<button class="item" data-a="go" data-v="${r}"><span class="ic">${s}</span><span class="tx"><div class="t">${u}</div><div class="s">${l}</div></span><span class="muted">\u203A</span></button>`,e=C(d.recurrings).length,a=jt().length,o=ft()&&p.sync==="off"?'<button class="banner" data-a="go" data-v="drive"><span class="count">\u2601\uFE0E</span><span><b>Collega Google Drive</b><br><span class="small">Per avere gli stessi dati su telefono e computer, e una copia di sicurezza.</span></span></button>':"",n=window.matchMedia?.("(display-mode: standalone)").matches||navigator.standalone,i=/iphone|ipad|ipod/i.test(navigator.userAgent)||navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1,c=n||localStorage.getItem("10p-hide-install")?"":`<div class="card small"><div class="row between"><b>Installa 10% come app</b><button class="btn ghost small" data-a="hideInstall">Chiudi</button></div>
+    ${i?"Su iPhone: apri questa pagina con <b>Safari</b>, tocca <b>Condividi</b> (il quadrato con la freccia) e poi <b>Aggiungi alla schermata Home</b>.":"Su Android (Chrome): menu \u22EE \u2192 <b>Installa app</b>. Sul computer (Chrome o Edge): icona di installazione nella barra dell'indirizzo. Su Mac con Safari: menu <b>File \u2192 Aggiungi al Dock</b>."}</div>`;return`${a?`<button class="banner" data-a="go" data-v="inbox"><span class="count">${a}</span><span><b>${a===1?"1 movimento da confermare":a+" movimenti da confermare"}</b><br><span class="small">Non contano nel rendiconto finch\xE9 non li confermi.</span></span></button>`:""}
+  ${o}${c}
+  <div class="list">
+    ${t("ricorrenti","\u{1F504}","Movimenti ricorrenti",e?`${e} impostati`:"Abbonamenti, bollette, entrate fisse")}
+    ${t("importa","\u{1F4E5}","Importa movimenti","Estratti conto, file di un'altra app, annulla un'importazione")}
+    ${a?"":t("inbox","\u2713","Da confermare","Nessun movimento in attesa")}
   </div><div class="list">
-    ${it('conti', '🏦', 'Conti e carte', accounts().length + ' conti')}
-    ${it('categorie', '🏷️', 'Categorie', 'Le voci del rendiconto e le tue sottocategorie')}
-    ${it('profilo', '👤', 'Dati personali', esc(prefs().name || 'Nome per il rendiconto'))}
-    ${it('drive', '☁︎', 'Google Drive e copie di sicurezza', clientId() ? (Drive.isLinked() ? 'Collegato' : 'Da collegare') : 'Non configurato')}
+    ${t("categorie","\u{1F3F7}\uFE0F","Categorie","Le categorie dei movimenti e del rendiconto")}
+    ${t("profilo","\u{1F464}","Dati personali",g(at().name||"Nome per il rendiconto"))}
+    ${t("drive","\u2601\uFE0E","Google Drive e copie di sicurezza",ft()?V()?"Collegato":"Da collegare":"Non configurato")}
   </div>
-  <p class="small muted" style="text-align:center">10% · versione 1.7 · i dati restano sul tuo dispositivo e nel tuo Google Drive · <a href="privacy.html" style="color:inherit">privacy</a></p>`;
-}
-
-function viewProfilo() {
-  const p = prefs();
-  return `<div class="card"><form data-form="profilo">
-    <label class="f"><span>Cognome e nome (compare sul rendiconto)</span><input class="i" name="name" value="${esc(p.name)}" required></label>
-    <label class="f"><span>Primo anno di rendicontazione</span><input class="i" name="startYear" type="number" min="2000" max="2100" value="${p.startYear}"></label>
-    <p class="small muted">I saldi iniziali dei conti si riferiscono al 1° gennaio di questo anno.</p>
-    <button class="btn block">Salva</button></form></div>`;
-}
-
-// ---------- Ricorrenti ----------
-function viewRicorrenti() {
-  const list = live(S.recurrings).sort((a, b) => (a.paused - b.paused) || a.name.localeCompare(b.name));
-  return `<div class="card small">Ogni volta che arriva la data, 10% crea il movimento. Per le spese con importo variabile (bollette) te lo fa confermare. Se importi l'estratto conto, il movimento della banca viene abbinato a quello già previsto, senza doppioni.</div>
+  <p class="small muted" style="text-align:center">10% \xB7 versione 1.9 \xB7 i dati restano sul tuo dispositivo e nel tuo Google Drive \xB7 <a href="privacy.html" style="color:inherit">privacy</a></p>`}function Jo(){let t=at();return`<div class="card"><form data-form="profilo">
+    <label class="f"><span>Cognome e nome (compare sul rendiconto)</span><input class="i" name="name" value="${g(t.name)}" required></label>
+    <label class="f"><span>Primo anno di rendicontazione</span><input class="i" name="startYear" type="number" min="2000" max="2100" value="${t.startYear}"></label>
+    <p class="small muted">I saldi iniziali dei conti si riferiscono al 1\xB0 gennaio di questo anno.</p>
+    <button class="btn block">Salva</button></form></div>`}function Yo(){let t=C(d.recurrings).sort((e,a)=>e.paused-a.paused||e.name.localeCompare(a.name));return`<div class="card small">Ogni volta che arriva la data, 10% crea il movimento. Per le spese con importo variabile (bollette) te lo fa confermare. Se importi l'estratto conto, il movimento della banca viene abbinato a quello gi\xE0 previsto, senza doppioni.</div>
   <button class="btn block" data-a="editRec" style="margin-bottom:14px">+ Nuovo ricorrente</button>
-  ${list.length ? `<div class="list">${list.map(r => {
-    const d = M.nextOccurrence(r);
-    return `<div class="item" style="cursor:default"><span class="ic">${r.type === 'giroconto' ? '🔁' : cat(r.categoryId)?.icon || '🔄'}</span>
-      <span class="tx" data-a="editRec" data-id="${r.id}" style="cursor:pointer"><div class="t">${esc(r.name)} ${r.paused ? '<span class="badge">in pausa</span>' : ''}</div>
-      <div class="s">${r.variable ? '≈ ' : ''}${money(r.amount)} · ${esc(FREQS[r.freq]?.label || '')}${d ? ' · prossimo ' + shortDate(d) : r.paused ? '' : ' · concluso'}</div></span>
-      <button class="btn sec small" data-a="togglePause" data-id="${r.id}">${r.paused ? 'Riattiva' : 'Pausa'}</button></div>`;
-  }).join('')}</div>` : `<div class="card empty">Nessun ricorrente.<br><span class="small">Esempi: affitto, telefono, Netflix, stipendio.</span></div>`}`;
-}
-
-// ---------- Importa ----------
-let importState = null;
-function viewImporta() {
-  if (!accounts().length) return `<div class="card">Prima aggiungi almeno un conto.</div>`;
-  let html = `<div class="card small">
+  ${t.length?`<div class="list">${t.map(e=>{let a=ge(e);return`<div class="item" style="cursor:default"><span class="ic">${e.type==="giroconto"?"\u{1F501}":Y(e.categoryId)?.icon||"\u{1F504}"}</span>
+      <span class="tx" data-a="editRec" data-id="${e.id}" style="cursor:pointer"><div class="t">${g(e.name)} ${e.paused?'<span class="badge">in pausa</span>':""}</div>
+      <div class="s">${e.variable?"\u2248 ":""}${h(e.amount)} \xB7 ${g(ea[e.freq]?.label||"")}${a?" \xB7 prossimo "+Et(a):e.paused?"":" \xB7 concluso"}</div></span>
+      <button class="btn sec small" data-a="togglePause" data-id="${e.id}">${e.paused?"Riattiva":"Pausa"}</button></div>`}).join("")}</div>`:'<div class="card empty">Nessun ricorrente.<br><span class="small">Esempi: affitto, telefono, Netflix, stipendio.</span></div>'}`}var D=null;function Ho(){if(!lt().length)return'<div class="card">Prima aggiungi almeno un conto.</div>';let t=`<div class="card small">
     <b>Quale file usare</b><br>
-    • <b>Banco BPM</b>: dall'home banking scarica la <i>lista movimenti</i> in Excel.<br>
-    • <b>American Express</b>: scarica l'estratto in <i>Excel</i> (va bene anche CSV).<br>
-    • Altre banche: Excel o CSV con data, importo e descrizione.<br>
-    • <b>Un'altra app di spese</b> (Excel con i fogli Spese ed Entrate): le sue categorie vengono abbinate alle voci del rendiconto.<br>
-    I movimenti arrivano in <b>Da confermare</b> con la categoria già proposta. Lo stesso file importato due volte non crea doppioni.</div>
-    <label class="btn block" style="text-align:center;margin-bottom:14px">Scegli il file…<input type="file" accept=".xlsx,.xlsm,.csv,.txt,.xls,.pdf" data-on="importFile" hidden></label>`;
-  if (importState?.error) html += `<div class="warn-box">${esc(importState.error)}</div>`;
-  if (importState?.parsed?.format === 'app') return html + viewImportApp();
-  if (!importState?.parsed) html += viewImportsDone();
-  if (importState?.parsed) {
-    const { parsed, fileName } = importState;
-    const prep = I.prepareImport(S, parsed, importState.accountId);
-    importState.prep = prep;
-    html += `<div class="card"><h2>${esc(fileName)}</h2>
-      <p style="margin-top:0">Riconosciuto: <b>${esc(parsed.label)}</b></p>
-      <label class="f"><span>Su quale conto?</span><select class="i" data-on="importAcc">${accOptions(importState.accountId)}</select></label>
-      <p>${parsed.rows.length} movimenti nel file: <b>${prep.fresh.length} nuovi</b>${prep.duplicates ? `, ${prep.duplicates} già presenti (saltati)` : ''}.<br>
-      <span class="small muted">Entrate ${money(prep.sumIn)} · Uscite ${money(prep.sumOut)}</span></p>
-      ${prep.check ? `<div class="${prep.check.ok ? 'ok-box' : 'warn-box'} small">${esc(prep.check.text)}</div>` : `<div class="warn-box small">Questo file non riporta i totali. Dopo l'importazione confronta il saldo di <b>${esc(prep.account?.name || '')}</b> in 10% con quello dell'app della banca.</div>`}
-      <button class="btn block" data-a="doImport" ${prep.fresh.length ? '' : 'disabled'}>Importa ${prep.fresh.length} movimenti</button></div>
-      ${prep.fresh.length ? `<div class="section-title">Anteprima</div><div class="list">${prep.fresh.slice(0, 12).map(it => {
-        const s = it.sug; const c = s.categoryId ? cat(s.categoryId) : null;
-        const label = s.type === 'giroconto' ? '🔁 Giroconto' + (s.otherAccountId ? ' ' + (it.row.amount > 0 ? 'da ' : 'verso ') + (acc(s.otherAccountId)?.name || '') : '') : c ? `${c.icon || ''} ${c.name}` : '❔ da classificare';
-        return `<div class="item" style="cursor:default"><span class="tx"><div class="t">${esc(label)}</div><div class="s">${shortDate(it.row.date)} · ${esc(it.row.desc)}</div></span><span class="amt ${it.row.amount > 0 ? 'in' : 'out'}">${money(it.row.amount)}</span></div>`;
-      }).join('')}${prep.fresh.length > 12 ? `<div class="item muted small" style="cursor:default">… e altri ${prep.fresh.length - 12}</div>` : ''}</div>` : ''}`;
-  }
-  return html;
-}
-
-// importazioni già fatte: si possono annullare in blocco
-function importGroups() {
-  const g = {};
-  for (const t of live(S.transactions)) {
-    if (t.source?.kind !== 'import') continue;
-    const k = (t.source.file || 'file senza nome') + '|' + (t.source.format || '');
-    g[k] = g[k] || { key: k, file: t.source.file || 'file senza nome', format: t.source.format, n: 0, pending: 0, from: t.date, to: t.date };
-    g[k].n++; if (t.status === 'pending') g[k].pending++;
-    if (t.date < g[k].from) g[k].from = t.date; if (t.date > g[k].to) g[k].to = t.date;
-  }
-  return Object.values(g).sort((a, b) => b.to.localeCompare(a.to));
-}
-function viewImportsDone() {
-  const gs = importGroups();
-  if (!gs.length) return '';
-  return `<div class="section-title">Importazioni fatte</div><div class="list">${gs.map(g => `<div class="item" style="cursor:default"><span class="tx"><div class="t">${esc(g.file)}</div>
-    <div class="s">${g.n} movimenti${g.pending ? ` (${g.pending} da confermare)` : ''} · dal ${shortDate(g.from)} ${g.from.slice(0, 4)} al ${shortDate(g.to)} ${g.to.slice(0, 4)}</div></span>
-    <button class="btn danger small" data-a="undoImport" data-k="${esc(g.key)}">Elimina</button></div>`).join('')}</div>
-    <p class="small muted">«Elimina» toglie tutti i movimenti arrivati da quel file, anche quelli già confermati.</p>`;
-}
-
-function viewImportApp() {
-  const { parsed, fileName } = importState;
-  const prep = I.prepareAppImport(S, parsed);
-  importState.prep = prep;
-  const map = importState.map || (importState.map = { cats: {}, accounts: {} });
-  for (const c of parsed.cats) { const k = c.dir + ':' + c.name; if (!(k in map.cats)) map.cats[k] = I.guessOldCat(S, c.dir, c.name); }
-  for (const o of parsed.oldAccounts) if (!(o in map.accounts)) {
-    const same = accounts().find(a => a.name.toLowerCase() === o.toLowerCase());
-    map.accounts[o] = (same || accounts().find(a => a.kind === 'banca') || accounts()[0]).id;
-  }
-  const start = prefs().startYear;
-  const before = parsed.rows.filter(r => r.date < `${start}-01-01`).length;
-  const catRow = c => `<tr><td>${esc(c.name)}<div class="small muted">${c.count} · ${money(c.total)}</div></td>
-    <td><select class="i" data-a="mapCat" data-k="${esc(c.dir + ':' + c.name)}">${catOptions(c.dir === 'in' ? 'entrata' : 'uscita', map.cats[c.dir + ':' + c.name])}</select></td></tr>`;
-  const n = prep.fresh.length + prep.freshTr.length;
-  return `<div class="card"><h2>${esc(fileName)}</h2>
-    <p style="margin-top:0">Riconosciuto: <b>${esc(parsed.label)}</b>.<br>${parsed.rows.length + (parsed.transfers || []).length} movimenti: <b>${n} nuovi</b>${prep.duplicates ? `, ${prep.duplicates} già presenti (saltati)` : ''}.</p>
-    ${before ? `<div class="warn-box small">${before} movimenti sono precedenti al ${start}, il tuo primo anno: entreranno nel rendiconto del loro anno ma non cambiano i saldi dei conti. Se vuoi usare 10% anche per quell'anno, cambia il primo anno in <b>Altro → Dati personali</b> e i saldi iniziali dei conti.</div>` : ''}
-    <p class="small">Controlla a quale voce del rendiconto va ogni categoria della vecchia app. 10% si ricorderà queste scelte.</p></div>
-    <div class="card"><h2>Conti</h2><table class="r">${parsed.oldAccounts.map(o => `<tr><td>${esc(o)}</td><td><select class="i" data-a="mapAcc" data-k="${esc(o)}">${accOptions(map.accounts[o])}</select></td></tr>`).join('')}</table></div>
-    <div class="card"><h2>Categorie delle uscite</h2><table class="r">${parsed.cats.filter(c => c.dir === 'out').map(catRow).join('')}</table></div>
-    <div class="card"><h2>Categorie delle entrate</h2><table class="r">${parsed.cats.filter(c => c.dir === 'in').map(catRow).join('')}</table></div>
-    <label class="check"><input type="checkbox" data-on="appConfirmed" ${importState.confirmed !== false ? 'checked' : ''}><span>Registra i movimenti già confermati (altrimenti finiscono in «Da confermare»)</span></label>
-    <button class="btn block" data-a="doImportApp" ${n ? '' : 'disabled'}>Importa ${n} movimenti</button>`;
-}
-
-// ---------- Conti ----------
-function viewConti() {
-  const p = prefs();
-  const all = live(S.accounts).sort((a, b) => (a.archived - b.archived) || ((a.order ?? 0) - (b.order ?? 0)));
-  return `<div class="list">${all.map(a => `<button class="item" data-a="openAcc" data-id="${a.id}"><span class="ic">${{ banca: '🏦', cassa: '💶', carta: '💳', altri: '📲', economato: '📒' }[a.kind] || '💼'}</span>
-    <span class="tx"><div class="t">${esc(a.name)} ${defaultAccount()?.id === a.id ? '<span class="badge grey">predefinito</span>' : ''} ${a.archived ? '<span class="badge grey">archiviato</span>' : ''}</div><div class="s">${esc(ACCOUNT_KINDS[a.kind]?.label || '')} · saldo al 1/1/${p.startYear}: ${money(a.opening)}</div></span>
-    <span class="amt">${money(M.balance(S, a.id, todayStr()))}</span></button>`).join('')}</div>
-    <button class="btn block" data-a="openAcc">+ Nuovo conto o carta</button>
-    <p class="small muted">Le carte di credito e i conti come PayPal o Satispay si ricaricano dal conto in banca: quegli addebiti sono <b>giroconti</b>, non spese. Le spese vere si vedono importando l'estratto della carta.</p>`;
-}
-
-// ---------- Categorie ----------
-function viewCategorie() {
-  const all = live(S.categories);
-  const used = {};
-  for (const t of live(S.transactions)) if (t.categoryId) used[t.categoryId] = (used[t.categoryId] || 0) + 1;
-  const block = sec => `<div class="section-title">${SECTIONS[sec].label}</div><div class="list">${all.filter(c => c.section === sec).sort((a, b) => (a.archived - b.archived) || ((a.order ?? 0) - (b.order ?? 0))).map(c =>
-    `<button class="item" data-a="editCat" data-id="${c.id}"><span class="ic">${c.icon || '🏷️'}</span><span class="tx"><div class="t">${esc(c.name)} ${c.archived ? '<span class="badge grey">archiviata</span>' : ''}</div>
-    <div class="s">${used[c.id] ? used[c.id] + ' movimenti' : 'nessun movimento'}</div></span><span class="muted small">${esc(c.code || '')}</span></button>`).join('')}</div>`;
-  return `<div class="card small">Sono le categorie che scegli per ogni movimento e le stesse righe del rendiconto per l'economo. Puoi aggiungerne, rinominarle, spostarle tra ordinarie e straordinarie, o archiviarle.</div>
+    \u2022 <b>Banco BPM</b>: dall'home banking scarica la <i>lista movimenti</i> in Excel.<br>
+    \u2022 <b>American Express</b>: scarica l'estratto in <i>Excel</i> (va bene anche CSV).<br>
+    \u2022 Altre banche: Excel o CSV con data, importo e descrizione.<br>
+    \u2022 <b>Un'altra app di spese</b> (Excel con i fogli Spese ed Entrate): le sue categorie vengono abbinate alle voci del rendiconto.<br>
+    I movimenti arrivano in <b>Da confermare</b> con la categoria gi\xE0 proposta. Lo stesso file importato due volte non crea doppioni.</div>
+    <label class="btn block" style="text-align:center;margin-bottom:14px">Scegli il file\u2026<input type="file" accept=".xlsx,.xlsm,.csv,.txt,.xls,.pdf" data-on="importFile" hidden></label>`;if(D?.error&&(t+=`<div class="warn-box">${g(D.error)}</div>`),D?.parsed?.format==="app")return t+Vo();if(D?.parsed||(t+=Qo()),D?.parsed){let{parsed:e,fileName:a}=D,o=je(d,e,D.accountId);D.prep=o,t+=`<div class="card"><h2>${g(a)}</h2>
+      <p style="margin-top:0">Riconosciuto: <b>${g(e.label)}</b></p>
+      <label class="f"><span>Su quale conto?</span><select class="i" data-on="importAcc">${et(D.accountId)}</select></label>
+      <p>${e.rows.length} movimenti nel file: <b>${o.fresh.length} nuovi</b>${o.duplicates?`, ${o.duplicates} gi\xE0 presenti (saltati)`:""}.<br>
+      <span class="small muted">Entrate ${h(o.sumIn)} \xB7 Uscite ${h(o.sumOut)}</span></p>
+      ${o.check?`<div class="${o.check.ok?"ok-box":"warn-box"} small">${g(o.check.text)}</div>`:`<div class="warn-box small">Questo file non riporta i totali. Dopo l'importazione confronta il saldo di <b>${g(o.account?.name||"")}</b> in 10% con quello dell'app della banca.</div>`}
+      <button class="btn block" data-a="doImport" ${o.fresh.length?"":"disabled"}>Importa ${o.fresh.length} movimenti</button></div>
+      ${o.fresh.length?`<div class="section-title">Anteprima</div><div class="list">${o.fresh.slice(0,12).map(n=>{let i=n.sug,c=i.categoryId?Y(i.categoryId):null,r=i.type==="giroconto"?"\u{1F501} Giroconto"+(i.otherAccountId?" "+(n.row.amount>0?"da ":"verso ")+(mt(i.otherAccountId)?.name||""):""):c?`${c.icon||""} ${c.name}`:"\u2754 da classificare";return`<div class="item" style="cursor:default"><span class="tx"><div class="t">${g(r)}</div><div class="s">${Et(n.row.date)} \xB7 ${g(n.row.desc)}</div></span><span class="amt ${n.row.amount>0?"in":"out"}">${h(n.row.amount)}</span></div>`}).join("")}${o.fresh.length>12?`<div class="item muted small" style="cursor:default">\u2026 e altri ${o.fresh.length-12}</div>`:""}</div>`:""}`}return t}function Ka(){let t={};for(let e of C(d.transactions)){if(e.source?.kind!=="import")continue;let a=(e.source.file||"file senza nome")+"|"+(e.source.format||"");t[a]=t[a]||{key:a,file:e.source.file||"file senza nome",format:e.source.format,n:0,pending:0,from:e.date,to:e.date},t[a].n++,e.status==="pending"&&t[a].pending++,e.date<t[a].from&&(t[a].from=e.date),e.date>t[a].to&&(t[a].to=e.date)}return Object.values(t).sort((e,a)=>a.to.localeCompare(e.to))}function Qo(){let t=Ka();return t.length?`<div class="section-title">Importazioni fatte</div><div class="list">${t.map(e=>`<div class="item" style="cursor:default"><span class="tx"><div class="t">${g(e.file)}</div>
+    <div class="s">${e.n} movimenti${e.pending?` (${e.pending} da confermare)`:""} \xB7 dal ${Et(e.from)} ${e.from.slice(0,4)} al ${Et(e.to)} ${e.to.slice(0,4)}</div></span>
+    <button class="btn danger small" data-a="undoImport" data-k="${g(e.key)}">Elimina</button></div>`).join("")}</div>
+    <p class="small muted">\xABElimina\xBB toglie tutti i movimenti arrivati da quel file, anche quelli gi\xE0 confermati.</p>`:""}function Vo(){let{parsed:t,fileName:e}=D,a=Ge(d,t);D.prep=a;let o=D.map||(D.map={cats:{},accounts:{}});for(let s of t.cats){let u=s.dir+":"+s.name;u in o.cats||(o.cats[u]=_e(d,s.dir,s.name))}for(let s of t.oldAccounts)if(!(s in o.accounts)){let u=lt().find(l=>l.name.toLowerCase()===s.toLowerCase());o.accounts[s]=(u||lt().find(l=>l.kind==="banca")||lt()[0]).id}let n=at().startYear,i=t.rows.filter(s=>s.date<`${n}-01-01`).length,c=s=>`<tr><td>${g(s.name)}<div class="small muted">${s.count} \xB7 ${h(s.total)}</div></td>
+    <td><select class="i" data-a="mapCat" data-k="${g(s.dir+":"+s.name)}">${ae(s.dir==="in"?"entrata":"uscita",o.cats[s.dir+":"+s.name])}</select></td></tr>`,r=a.fresh.length+a.freshTr.length;return`<div class="card"><h2>${g(e)}</h2>
+    <p style="margin-top:0">Riconosciuto: <b>${g(t.label)}</b>.<br>${t.rows.length+(t.transfers||[]).length} movimenti: <b>${r} nuovi</b>${a.duplicates?`, ${a.duplicates} gi\xE0 presenti (saltati)`:""}.</p>
+    ${i?`<div class="warn-box small">${i} movimenti sono precedenti al ${n}, il tuo primo anno: entreranno nel rendiconto del loro anno ma non cambiano i saldi dei conti. Se vuoi usare 10% anche per quell'anno, cambia il primo anno in <b>Altro \u2192 Dati personali</b> e i saldi iniziali dei conti.</div>`:""}
+    <p class="small">Controlla a quale voce del rendiconto va ogni categoria della vecchia app. 10% si ricorder\xE0 queste scelte.</p></div>
+    <div class="card"><h2>Conti</h2><table class="r">${t.oldAccounts.map(s=>`<tr><td>${g(s)}</td><td><select class="i" data-a="mapAcc" data-k="${g(s)}">${et(o.accounts[s])}</select></td></tr>`).join("")}</table></div>
+    <div class="card"><h2>Categorie delle uscite</h2><table class="r">${t.cats.filter(s=>s.dir==="out").map(c).join("")}</table></div>
+    <div class="card"><h2>Categorie delle entrate</h2><table class="r">${t.cats.filter(s=>s.dir==="in").map(c).join("")}</table></div>
+    <label class="check"><input type="checkbox" data-on="appConfirmed" ${D.confirmed!==!1?"checked":""}><span>Registra i movimenti gi\xE0 confermati (altrimenti finiscono in \xABDa confermare\xBB)</span></label>
+    <button class="btn block" data-a="doImportApp" ${r?"":"disabled"}>Importa ${r} movimenti</button>`}function Ko(){let t=ht(d,U()),e=C(d.accounts).filter(r=>!r.archived).sort((r,s)=>(r.order??0)-(s.order??0)),a=C(d.accounts).filter(r=>r.archived),o=e.filter(r=>!r.noTotal),n=J(o.reduce((r,s)=>r+(t[s.id]||0),0)),i=e.length-o.length,c=r=>`<div class="item" style="cursor:default">
+    <span class="ic">${Wa[r.kind]||"\u{1F4BC}"}</span>
+    <span class="tx" data-a="accTx" data-id="${r.id}" style="cursor:pointer"><div class="t">${g(r.name)} ${oe()?.id===r.id?'<span class="badge grey">predefinito</span>':""}${r.noTotal?' <span class="badge grey">escluso dal totale</span>':""}${r.archived?' <span class="badge grey">archiviato</span>':""}</div>
+    <div class="s">${g(Pa[r.kind]?.label||"")}</div></span>
+    <span class="amt ${(t[r.id]||0)<0?"out":""}" data-a="accTx" data-id="${r.id}" style="cursor:pointer">${h(t[r.id]||0)}</span>
+    <button class="iconbtn" data-a="openAcc" data-id="${r.id}" aria-label="Impostazioni del conto" style="box-shadow:none;background:var(--bg)">\u22EF</button></div>`;return`<div class="card hero"><h2>Saldo totale</h2><div class="big ${n<0?"out":""}">${h(n)}</div>
+      ${i?`<div class="sub">${i===1?"1 conto escluso":i+" conti esclusi"} dal totale</div>`:""}</div>
+    <div class="btns" style="margin-bottom:14px"><button class="btn sec small" data-a="newGiro">\u{1F501} Giroconto</button><button class="btn sec small" data-a="rettifica">\u2696\uFE0F Aggiorna un saldo</button><button class="btn sec small" data-a="openAcc">+ Nuovo conto</button></div>
+    <div class="list">${e.map(c).join("")}</div>
+    ${a.length?`<div class="section-title">Archiviati</div><div class="list">${a.map(c).join("")}</div>`:""}
+    <p class="small muted">Tocca un conto per vederne i movimenti, oppure \u22EF per modificarlo. \xABAggiorna un saldo\xBB allinea il saldo a quello reale con una rettifica che non entra nel rendiconto.</p>`}function Xo(){let t=C(d.categories),e={};for(let o of C(d.transactions))o.categoryId&&(e[o.categoryId]=(e[o.categoryId]||0)+1);let a=o=>`<div class="section-title">${st[o].label}</div><div class="list">${t.filter(n=>n.section===o).sort((n,i)=>n.archived-i.archived||(n.order??0)-(i.order??0)).map(n=>`<button class="item" data-a="editCat" data-id="${n.id}"><span class="ic">${n.icon||"\u{1F3F7}\uFE0F"}</span><span class="tx"><div class="t">${g(n.name)} ${n.archived?'<span class="badge grey">archiviata</span>':""}</div>
+    <div class="s">${e[n.id]?e[n.id]+" movimenti":"nessun movimento"}</div></span><span class="muted small">${g(n.code||"")}</span></button>`).join("")}</div>`;return`<div class="card small">Sono le categorie che scegli per ogni movimento e le stesse righe del rendiconto per l'economo. Puoi aggiungerne, rinominarle, spostarle tra ordinarie e straordinarie, o archiviarle.</div>
     <button class="btn block" data-a="editCat">+ Nuova categoria</button>
-    ${block('EO')}${block('ES')}${block('UO')}${block('US')}`;
-}
-
-// ---------- Drive ----------
-function viewDrive() {
-  const cid = clientId();
-  const last = localStorage.getItem('10p-last-sync');
-  let html = '';
-  if (!cid) {
-    html += `<div class="card"><h2>Google Drive non è ancora configurato</h2><p class="small">Chi ha pubblicato l'app deve inserire il <i>Client ID</i> di Google nel file <code>config.js</code>. In alternativa incollalo qui sotto.</p>
-      <label class="f"><span>Client ID</span><input class="i" data-on="clientId" placeholder="…apps.googleusercontent.com"></label></div>`;
-  } else {
-    html += `<div class="card"><h2>Sincronizzazione</h2>
-      <p style="margin-top:0">${Drive.isLinked() ? '✓ Collegato a Google Drive' + (ui.driveUser ? ' (' + esc(ui.driveUser) + ')' : '') : 'Non collegato in questo momento.'}<br>
-      <span class="small muted">${last ? 'Ultima sincronizzazione: ' + new Date(Number(last)).toLocaleString('it-IT') : 'Mai sincronizzato su questo dispositivo.'}</span></p>
-      ${ui.sync === 'err' ? `<div class="warn-box small">${esc(ui.syncMsg)}</div>` : ''}
-      <div class="btns"><button class="btn" data-a="syncNow">${Drive.isLinked() ? 'Sincronizza ora' : 'Collega e sincronizza'}</button>${Drive.isLinked() ? '<button class="btn sec" data-a="driveOff">Scollega</button>' : ''}</div>
-      <p class="small muted">I dati si salvano in una cartella privata dell'app nel tuo Drive: 10% non vede gli altri tuoi file. ${Drive.autoMode()
-        ? "Dopo il primo collegamento la sincronizzazione è automatica: all'apertura, dopo ogni modifica e ogni 5 minuti."
-        : "Google chiede di riconfermare l'accesso circa ogni ora: se l'icona ☁︎ diventa arancione, toccala."}</p></div>
+    ${a("EO")}${a("ES")}${a("UO")}${a("US")}`}function Zo(){let t=ft(),e=localStorage.getItem("10p-last-sync"),a="";return t?a+=`<div class="card"><h2>Sincronizzazione</h2>
+      <p style="margin-top:0">${V()?"\u2713 Collegato a Google Drive"+(p.driveUser?" ("+g(p.driveUser)+")":""):"Non collegato in questo momento."}<br>
+      <span class="small muted">${e?"Ultima sincronizzazione: "+new Date(Number(e)).toLocaleString("it-IT"):"Mai sincronizzato su questo dispositivo."}</span></p>
+      ${p.sync==="err"?`<div class="warn-box small">${g(p.syncMsg)}</div>`:""}
+      <div class="btns"><button class="btn" data-a="syncNow">${V()?"Sincronizza ora":"Collega e sincronizza"}</button>${V()?'<button class="btn sec" data-a="driveOff">Scollega</button>':""}</div>
+      <p class="small muted">I dati si salvano in una cartella privata dell'app nel tuo Drive: 10% non vede gli altri tuoi file. ${wa()?"Dopo il primo collegamento la sincronizzazione \xE8 automatica: all'apertura, dopo ogni modifica e ogni 5 minuti.":"Google chiede di riconfermare l'accesso circa ogni ora: se l'icona \u2601\uFE0E diventa arancione, toccala."}</p></div>
       <div class="card"><h2>Copie settimanali su Drive</h2><p class="small" style="margin-top:0">Ogni settimana 10% salva una copia datata (si tengono le ultime 12).</p>
-      <button class="btn sec small" data-a="listBackups">Mostra le copie</button><div id="bk"></div></div>`;
-  }
-  html += `<div class="card"><h2>Copia sul dispositivo</h2>
+      <button class="btn sec small" data-a="listBackups">Mostra le copie</button><div id="bk"></div></div>`:a+=`<div class="card"><h2>Google Drive non \xE8 ancora configurato</h2><p class="small">Chi ha pubblicato l'app deve inserire il <i>Client ID</i> di Google nel file <code>config.js</code>. In alternativa incollalo qui sotto.</p>
+      <label class="f"><span>Client ID</span><input class="i" data-on="clientId" placeholder="\u2026apps.googleusercontent.com"></label></div>`,a+=`<div class="card"><h2>Copia sul dispositivo</h2>
     <p class="small" style="margin-top:0">Un file con tutti i tuoi dati, da conservare dove vuoi.</p>
     <div class="btns"><button class="btn sec" data-a="exportJson">Scarica copia (.json)</button>
-    <label class="btn sec">Ripristina da file…<input type="file" accept=".json,application/json" data-on="importJson" hidden></label></div></div>`;
-  if (cid && localStorage.getItem('10p-client-id')) html += `<p class="small muted">Client ID personalizzato su questo dispositivo. <button class="btn ghost small" data-a="clearClientId">Rimuovi</button></p>`;
-  return html;
-}
-
-// ---------- primo avvio ----------
-function viewOnboarding() {
-  const y = Math.max(2027, Number(todayStr().slice(0, 4)));
-  const preset = [
-    ['Conto corrente', 'banca', true], ['Contanti', 'cassa', true], ['Carta di credito', 'carta', false],
-    ['American Express', 'carta', false], ['PayPal', 'altri', false], ['Satispay', 'altri', false], ['Titoli e investimenti', 'altri', false],
-  ];
-  return `<div class="top"><h1>Benvenuto in 10%</h1></div><main>
+    <label class="btn sec">Ripristina da file\u2026<input type="file" accept=".json,application/json" data-on="importJson" hidden></label></div></div>`,t&&localStorage.getItem("10p-client-id")&&(a+='<p class="small muted">Client ID personalizzato su questo dispositivo. <button class="btn ghost small" data-a="clearClientId">Rimuovi</button></p>'),a}function tn(){return`<div class="top"><h1>Benvenuto in 10%</h1></div><main>
   <form data-form="onboarding">
   <div class="card"><p style="margin-top:0">Registra entrate e uscite durante l'anno: a fine anno rendiconto e nota per l'economo si compilano da soli.</p>
     <label class="f"><span>Cognome e nome (compare sul rendiconto)</span><input class="i" name="name" required autocomplete="name"></label>
-    <label class="f"><span>Da quale anno inizi?</span><input class="i" name="startYear" type="number" value="${y}" min="2000" max="2100"></label></div>
-  <div class="card"><h2>I tuoi conti</h2><p class="small muted" style="margin-top:0">Seleziona quelli che usi e scrivi il saldo al 1° gennaio. Potrai cambiarli dopo.</p>
-    ${preset.map(([n, k, on], i) => `<div class="row" style="margin-bottom:10px"><label class="check" style="flex:1;margin:0"><input type="checkbox" name="use${i}" ${on ? 'checked' : ''}><span>${n}</span></label>
-      <input class="i num" name="op${i}" inputmode="decimal" placeholder="saldo 1/1" style="width:120px"><input type="hidden" name="n${i}" value="${n}"><input type="hidden" name="k${i}" value="${k}"></div>`).join('')}
-    <p class="small muted">Per le carte di credito il saldo iniziale è quanto devi ancora pagare, con il segno meno.</p></div>
+    <label class="f"><span>Da quale anno inizi?</span><input class="i" name="startYear" type="number" value="${Math.max(2027,Number(U().slice(0,4)))}" min="2000" max="2100"></label></div>
+  <div class="card"><h2>I tuoi conti</h2><p class="small muted" style="margin-top:0">Seleziona quelli che usi e scrivi il saldo al 1\xB0 gennaio. Potrai cambiarli dopo.</p>
+    ${[["Conto corrente","banca",!0],["Contanti","cassa",!0],["Carta di credito","carta",!1],["American Express","carta",!1],["PayPal","altri",!1],["Satispay","altri",!1],["Titoli e investimenti","altri",!1]].map(([a,o,n],i)=>`<div class="row" style="margin-bottom:10px"><label class="check" style="flex:1;margin:0"><input type="checkbox" name="use${i}" ${n?"checked":""}><span>${a}</span></label>
+      <input class="i num" name="op${i}" inputmode="decimal" placeholder="saldo 1/1" style="width:120px"><input type="hidden" name="n${i}" value="${a}"><input type="hidden" name="k${i}" value="${o}"></div>`).join("")}
+    <p class="small muted">Per le carte di credito il saldo iniziale \xE8 quanto devi ancora pagare, con il segno meno.</p></div>
   <button class="btn block">Inizia</button></form>
-  <div class="card" style="margin-top:14px"><b>Usi già 10% su un altro dispositivo?</b><p class="small muted" style="margin:4px 0 10px">Non compilare il modulo qui sopra: recupera i tuoi dati da Google Drive.</p>
-    ${clientId() ? `<button class="btn sec block" data-a="onbDrive">Recupera i miei dati da Google Drive</button>` : ''}
-    <label class="btn ghost small" style="margin-top:6px;display:inline-block">Oppure ripristina da un file di copia…<input type="file" accept=".json" data-on="importJson" hidden></label></div>
-  </main>`;
-}
-
-// ---------------- editor movimento ----------------
-let ed = null;
-function defaultAccount() {
-  const d = byId(S.accounts, prefs().defaultAccountId);
-  if (d && !d.archived) return d;
-  return accounts().find(a => a.kind === 'cassa') || accounts()[0];
-}
-function openTxEditor(tx) {
-  const isNew = !tx;
-  ed = tx ? JSON.parse(JSON.stringify(tx)) : {
-    id: uid(), type: 'uscita', amount: 0, date: todayStr(), accountId: defaultAccount()?.id,
-    categoryId: null, toAccountId: null, note: '', status: 'ok', source: { kind: 'manual' },
-  };
-  ed._new = isNew;
-  ed._amountText = ed.amount ? String(ed.amount).replace('.', ',') : '';
-  ed._showAll = false;
-  drawTxEditor();
-}
-function drawTxEditor() {
-  const t = ed;
-  const seg = (v, l) => `<button type="button" class="${t.type === v ? 'on' : ''}" data-a="edType" data-v="${v}">${l}</button>`;
-  let catHtml = '';
-  if (t.type !== 'giroconto') {
-    const list = t._showAll ? catsFor(t.type).concat(catsFor(t.type === 'entrata' ? 'uscita' : 'entrata')) : catsFor(t.type);
-    const freq = {};
-    for (const x of live(S.transactions)) if (x.categoryId && x.type === t.type) freq[x.categoryId] = (freq[x.categoryId] || 0) + 1;
-    const sorted = [...list].sort((a, b) => (freq[b.id] || 0) - (freq[a.id] || 0));
-    const shown = t._showAll ? list : sorted.slice(0, 15);
-    if (t.categoryId && !shown.find(c => c.id === t.categoryId) && cat(t.categoryId)) shown.unshift(cat(t.categoryId));
-    catHtml = `<div class="cats">${shown.map(c => `<button type="button" class="${c.id === t.categoryId ? 'on' : ''}" data-a="edCat" data-id="${c.id}"><span class="e">${c.icon || '🏷️'}</span>${esc(c.name.replace(/\s*\(.*\)$/, ''))}${t._showAll && M.isIncomeCat(S, c.id) !== (t.type === 'entrata') ? '<br><span class="small muted">rimborso</span>' : ''}</button>`).join('')}
-      ${t._showAll ? '' : `<button type="button" data-a="edAllCats"><span class="e">⋯</span>Tutte</button>`}</div>
-      <label class="f"><span>Conto</span><select class="i" data-ed="accountId">${accOptions(t.accountId)}</select></label>`;
-    if (t.type === 'entrata') catHtml += `<p class="small muted" style="margin-top:-6px">È il rimborso di una spesa? Tocca «Tutte» e scegli la categoria della spesa: verrà ridotta.</p>`;
-  } else {
-    catHtml = `<label class="f"><span>Da</span><select class="i" data-ed="accountId">${accOptions(t.accountId, { allowEmpty: true })}</select></label>
-      <label class="f"><span>A</span><select class="i" data-ed="toAccountId">${accOptions(t.toAccountId, { allowEmpty: true })}</select></label>
-      <p class="small muted" style="margin-top:-4px">Esempi: prelievo bancomat (banca → contanti), pagamento della carta di credito (banca → carta), ricarica PayPal.</p>`;
-  }
-  const html = `<h3>${t._new ? 'Nuovo movimento' : 'Movimento'}${t.status === 'pending' ? ' <span class="badge">da confermare</span>' : ''}</h3>
-    <div class="seg">${seg('uscita', 'Uscita')}${seg('entrata', 'Entrata')}${seg('giroconto', 'Giroconto')}</div>
-    <input class="amount ${t.type === 'entrata' ? 'in' : t.type === 'uscita' ? 'out' : ''}" inputmode="decimal" placeholder="0,00 €" data-ed="_amountText" value="${esc(t._amountText)}" autocomplete="off">
-    ${catHtml}
+  <div class="card" style="margin-top:14px"><b>Usi gi\xE0 10% su un altro dispositivo?</b><p class="small muted" style="margin:4px 0 10px">Non compilare il modulo qui sopra: recupera i tuoi dati da Google Drive.</p>
+    ${ft()?'<button class="btn sec block" data-a="onbDrive">Recupera i miei dati da Google Drive</button>':""}
+    <label class="btn ghost small" style="margin-top:6px;display:inline-block">Oppure ripristina da un file di copia\u2026<input type="file" accept=".json" data-on="importJson" hidden></label></div>
+  </main>`}var O=null;function oe(){let t=G(d.accounts,at().defaultAccountId);return t&&!t.archived?t:lt().find(e=>e.kind==="cassa")||lt()[0]}function Xe(t,e={}){if(t&&t.type==="rettifica")return oa({tx:t});let a=!t;O=t?JSON.parse(JSON.stringify(t)):{id:Pt(),type:"uscita",amount:0,date:U(),accountId:oe()?.id,categoryId:null,toAccountId:null,note:"",status:"ok",source:{kind:"manual"},...e},O._new=a,O._amountText=O.amount?String(O.amount).replace(".",","):"",O._showAll=!1,Ce()}function Ce(){let t=O,e=(i,c)=>`<button type="button" class="${t.type===i?"on":""}" data-a="edType" data-v="${i}">${c}</button>`,a="";if(t.type!=="giroconto"){let i=t._showAll?Ke(t.type).concat(Ke(t.type==="entrata"?"uscita":"entrata")):Ke(t.type),c={};for(let u of C(d.transactions))u.categoryId&&u.type===t.type&&(c[u.categoryId]=(c[u.categoryId]||0)+1);let r=[...i].sort((u,l)=>(c[l.id]||0)-(c[u.id]||0)),s=t._showAll?i:r.slice(0,15);t.categoryId&&!s.find(u=>u.id===t.categoryId)&&Y(t.categoryId)&&s.unshift(Y(t.categoryId)),a=`<div class="cats">${s.map(u=>`<button type="button" class="${u.id===t.categoryId?"on":""}" data-a="edCat" data-id="${u.id}"><span class="e">${u.icon||"\u{1F3F7}\uFE0F"}</span>${g(u.name.replace(/\s*\(.*\)$/,""))}${t._showAll&&rt(d,u.id)!==(t.type==="entrata")?'<br><span class="small muted">rimborso</span>':""}</button>`).join("")}
+      ${t._showAll?"":'<button type="button" data-a="edAllCats"><span class="e">\u22EF</span>Tutte</button>'}</div>
+      <label class="f"><span>Conto</span><select class="i" data-ed="accountId">${et(t.accountId)}</select></label>`,t.type==="entrata"&&(a+='<p class="small muted" style="margin-top:-6px">\xC8 il rimborso di una spesa? Tocca \xABTutte\xBB e scegli la categoria della spesa: verr\xE0 ridotta.</p>')}else a=`<label class="f"><span>Da</span><select class="i" data-ed="accountId">${et(t.accountId,{allowEmpty:!0})}</select></label>
+      <label class="f"><span>A</span><select class="i" data-ed="toAccountId">${et(t.toAccountId,{allowEmpty:!0})}</select></label>
+      <p class="small muted" style="margin-top:-4px">Esempi: prelievo bancomat (banca \u2192 contanti), pagamento della carta di credito (banca \u2192 carta), ricarica PayPal.</p>`;let o=`<h3>${t._new?"Nuovo movimento":"Movimento"}${t.status==="pending"?' <span class="badge">da confermare</span>':""}</h3>
+    <div class="seg">${e("uscita","Uscita")}${e("entrata","Entrata")}${e("giroconto","Giroconto")}</div>
+    <input class="amount ${t.type==="entrata"?"in":t.type==="uscita"?"out":""}" inputmode="decimal" placeholder="0,00 \u20AC" data-ed="_amountText" value="${g(t._amountText)}" autocomplete="off">
+    ${a}
     <div class="row" style="gap:10px"><label class="f" style="flex:1"><span>Data</span><input class="i" type="date" data-ed="date" value="${t.date}"></label></div>
-    <label class="f"><span>Nota (facoltativa)</span><input class="i" data-ed="note" value="${esc(t.note || '')}" placeholder="es. benzina viaggio a Bologna"></label>
-    ${t.bankText ? `<p class="small muted">Dall'estratto conto: ${esc(t.bankText)}</p>` : ''}
-    <button class="btn block" data-a="edSave">${t.status === 'pending' ? 'Conferma' : 'Salva'}</button>
+    <label class="f"><span>Nota (facoltativa)</span><input class="i" data-ed="note" value="${g(t.note||"")}" placeholder="es. benzina viaggio a Bologna"></label>
+    ${t.bankText?`<p class="small muted">Dall'estratto conto: ${g(t.bankText)}</p>`:""}
+    <button class="btn block" data-a="edSave">${t.status==="pending"?"Conferma":"Salva"}</button>
     <div class="btns" style="justify-content:space-between;margin-top:8px">
-      ${!t._new && t.type !== 'giroconto' ? `<button class="btn ghost small" data-a="edSplit">Dividi in più categorie</button>` : '<span></span>'}
-      ${t._new && !t.recurringId ? `<button class="btn ghost small" data-a="edRepeat">Ripeti ogni mese…</button>` : ''}
-      ${!t._new ? `<button class="btn danger small" data-a="delTx" data-id="${t.id}">Elimina</button>` : ''}</div>`;
-  const sheetEl = document.querySelector('.sheet');
-  if (sheetEl && sheetEl.dataset.kind === 'tx') { sheetEl.innerHTML = '<div class="grab"></div>' + html; }
-  else openSheet(html, s => { s.dataset.kind = 'tx'; if (t._new) setTimeout(() => s.querySelector('.amount')?.focus(), 250); });
-}
-function readEditor() {
-  document.querySelectorAll('.sheet [data-ed]').forEach(el => { ed[el.dataset.ed] = el.value; });
-  ed.amount = round2(Math.abs(parseAmount(ed._amountText)));
-}
-function saveEditor({ keepPending = false } = {}) {
-  readEditor();
-  const t = ed;
-  if (!t.amount || isNaN(t.amount)) return toast("Scrivi l'importo");
-  if (!t.date) return toast('Scegli la data');
-  if (t.type === 'giroconto') {
-    if (!t.accountId || !t.toAccountId || t.accountId === t.toAccountId) return toast('Scegli due conti diversi');
-    t.categoryId = null;
-  } else {
-    if (!t.categoryId) return toast('Scegli la categoria');
-    if (!t.accountId) return toast('Scegli il conto');
-    t.toAccountId = null;
-  }
-  const wasPending = t.status === 'pending';
-  if (!keepPending) t.status = 'ok';
-  const rec = { ...t }; delete rec._new; delete rec._amountText; delete rec._showAll;
-  upsert(S, 'transactions', rec);
-  if (wasPending && rec.bankText && rec.status === 'ok') { I.learn(S, rec); I.applyLearned(S); }
-  closeSheet();
-  ui.keepScroll = true;
-  commit();
-  toast(t._new ? 'Movimento registrato' : 'Salvato');
-}
-
-function openSplit() {
-  readEditor();
-  const t = ed;
-  if (!t.amount) return toast("Scrivi prima l'importo");
-  const parts = [{ categoryId: t.categoryId, amount: t.amount }, { categoryId: null, amount: 0 }];
-  const draw = () => {
-    const rest = round2(t.amount - parts.reduce((s, p) => s + (p.amount || 0), 0));
-    openSheet(`<h3>Dividi ${money(t.amount)}</h3>
-      ${parts.map((p, i) => `<div class="row" style="margin-bottom:8px"><select class="i" data-sp="${i}" style="flex:1">${catOptions(t.type, p.categoryId)}</select>
-        <input class="i num" inputmode="decimal" style="width:110px" data-spa="${i}" value="${p.amount ? String(p.amount).replace('.', ',') : ''}"></div>`).join('')}
+      ${!t._new&&t.type!=="giroconto"?'<button class="btn ghost small" data-a="edSplit">Dividi in pi\xF9 categorie</button>':"<span></span>"}
+      ${t._new&&!t.recurringId?'<button class="btn ghost small" data-a="edRepeat">Ripeti ogni mese\u2026</button>':""}
+      ${t._new?"":`<button class="btn danger small" data-a="delTx" data-id="${t.id}">Elimina</button>`}</div>`,n=document.querySelector(".sheet");n&&n.dataset.kind==="tx"?n.innerHTML='<div class="grab"></div>'+o:_t(o,i=>{i.dataset.kind="tx",t._new&&setTimeout(()=>i.querySelector(".amount")?.focus(),250)})}function Ft(){document.querySelectorAll(".sheet [data-ed]").forEach(t=>{O[t.dataset.ed]=t.value}),O.amount=J(Math.abs(ct(O._amountText)))}function Ua({keepPending:t=!1}={}){Ft();let e=O;if(!e.amount||isNaN(e.amount))return y("Scrivi l'importo");if(!e.date)return y("Scegli la data");if(e.type==="giroconto"){if(!e.accountId||!e.toAccountId||e.accountId===e.toAccountId)return y("Scegli due conti diversi");e.categoryId=null}else{if(!e.categoryId)return y("Scegli la categoria");if(!e.accountId)return y("Scegli il conto");e.toAccountId=null}let a=e.status==="pending";t||(e.status="ok");let o={...e};delete o._new,delete o._amountText,delete o._showAll,tt(d,"transactions",o),a&&o.bankText&&o.status==="ok"&&(Kt(d,o),Xt(d)),W(),p.keepScroll=!0,z(),y(e._new?"Movimento registrato":"Salvato")}function en(){Ft();let t=O;if(!t.amount)return y("Scrivi prima l'importo");let e=[{categoryId:t.categoryId,amount:t.amount},{categoryId:null,amount:0}],a=()=>{let o=J(t.amount-e.reduce((n,i)=>n+(i.amount||0),0));_t(`<h3>Dividi ${h(t.amount)}</h3>
+      ${e.map((n,i)=>`<div class="row" style="margin-bottom:8px"><select class="i" data-sp="${i}" style="flex:1">${ae(t.type,n.categoryId)}</select>
+        <input class="i num" inputmode="decimal" style="width:110px" data-spa="${i}" value="${n.amount?String(n.amount).replace(".",","):""}"></div>`).join("")}
       <button class="btn ghost small" data-a="spAdd">+ Aggiungi riga</button>
-      <p class="${Math.abs(rest) < 0.005 ? 'muted' : 'out'}">Da assegnare: ${money(rest)}</p>
-      <button class="btn block" data-a="spSave" ${Math.abs(rest) < 0.005 ? '' : 'disabled'}>Dividi</button>`, s => {
-      s.querySelectorAll('[data-sp]').forEach(el => el.onchange = () => { parts[el.dataset.sp].categoryId = el.value || null; });
-      s.querySelectorAll('[data-spa]').forEach(el => el.onchange = () => { parts[el.dataset.spa].amount = round2(Math.abs(parseAmount(el.value)) || 0); draw(); });
-      s.querySelector('[data-a=spAdd]').onclick = () => { parts.push({ categoryId: null, amount: 0 }); draw(); };
-      s.querySelector('[data-a=spSave]').onclick = () => {
-        if (parts.some(p => p.amount && !p.categoryId)) return toast('Scegli la categoria di ogni riga');
-        const good = parts.filter(p => p.amount > 0);
-        good.forEach((p, i) => {
-          const rec = { ...t, id: i === 0 ? t.id : uid(), amount: p.amount, categoryId: p.categoryId, status: 'ok', note: t.note || '', splitOf: i === 0 ? null : t.id, links: i === 0 ? (t.links || []) : [] };
-          delete rec._new; delete rec._amountText; delete rec._showAll;
-          upsert(S, 'transactions', rec);
-        });
-        closeSheet(); commit(); toast(`Diviso in ${good.length} movimenti`);
-      };
-    });
-  };
-  draw();
-}
-
-// ---------------- editor ricorrente ----------------
-function openRecEditor(r, fromTx) {
-  const isNew = !r;
-  const base = fromTx || {};
-  r = r ? { ...r } : {
-    id: uid(), name: base.note || (base.categoryId ? cat(base.categoryId)?.name : '') || '', amount: base.amount || 0, type: base.type || 'uscita',
-    categoryId: base.categoryId || null, accountId: base.accountId || accounts()[0]?.id, toAccountId: base.toAccountId || null,
-    freq: 'month', start: base.date || todayStr(), end: '', paused: false, autoConfirm: true, variable: false, nextK: 0,
-  };
-  const draw = () => {
-    const seg = (v, l) => `<button type="button" class="${r.type === v ? 'on' : ''}" data-rt="${v}">${l}</button>`;
-    openSheet(`<h3>${isNew ? 'Nuovo ricorrente' : 'Ricorrente'}</h3>
-      <div class="seg">${seg('uscita', 'Uscita')}${seg('entrata', 'Entrata')}${seg('giroconto', 'Giroconto')}</div>
-      <label class="f"><span>Nome</span><input class="i" data-r="name" value="${esc(r.name)}" placeholder="es. Netflix, Telefono, Stipendio"></label>
-      <label class="f"><span>Importo</span><input class="i num" inputmode="decimal" data-r="amount" value="${r.amount ? String(r.amount).replace('.', ',') : ''}"></label>
-      <label class="check"><input type="checkbox" data-rc="variable" ${r.variable ? 'checked' : ''}><span>L'importo cambia ogni volta (es. bollette): chiedimi di confermarlo</span></label>
-      ${r.type === 'giroconto'
-        ? `<label class="f"><span>Da</span><select class="i" data-r="accountId">${accOptions(r.accountId)}</select></label><label class="f"><span>A</span><select class="i" data-r="toAccountId">${accOptions(r.toAccountId, { allowEmpty: true })}</select></label>`
-        : `<label class="f"><span>Categoria</span><select class="i" data-r="categoryId">${catOptions(r.type, r.categoryId)}</select></label><label class="f"><span>Conto</span><select class="i" data-r="accountId">${accOptions(r.accountId)}</select></label>`}
-      <label class="f"><span>Frequenza</span><select class="i" data-r="freq">${Object.entries(FREQS).map(([k, f]) => `<option value="${k}" ${r.freq === k ? 'selected' : ''}>${f.label}</option>`).join('')}</select></label>
-      <div class="row" style="gap:10px"><label class="f" style="flex:1"><span>Prima volta</span><input class="i" type="date" data-r="start" value="${r.start}"></label>
-      <label class="f" style="flex:1"><span>Fino a (facoltativo)</span><input class="i" type="date" data-r="end" value="${r.end || ''}"></label></div>
-      <label class="check"><input type="checkbox" data-rc="autoConfirm" ${r.autoConfirm ? 'checked' : ''}><span>Registra senza chiedere conferma</span></label>
+      <p class="${Math.abs(o)<.005?"muted":"out"}">Da assegnare: ${h(o)}</p>
+      <button class="btn block" data-a="spSave" ${Math.abs(o)<.005?"":"disabled"}>Dividi</button>`,n=>{n.querySelectorAll("[data-sp]").forEach(i=>i.onchange=()=>{e[i.dataset.sp].categoryId=i.value||null}),n.querySelectorAll("[data-spa]").forEach(i=>i.onchange=()=>{e[i.dataset.spa].amount=J(Math.abs(ct(i.value))||0),a()}),n.querySelector("[data-a=spAdd]").onclick=()=>{e.push({categoryId:null,amount:0}),a()},n.querySelector("[data-a=spSave]").onclick=()=>{if(e.some(c=>c.amount&&!c.categoryId))return y("Scegli la categoria di ogni riga");let i=e.filter(c=>c.amount>0);i.forEach((c,r)=>{let s={...t,id:r===0?t.id:Pt(),amount:c.amount,categoryId:c.categoryId,status:"ok",note:t.note||"",splitOf:r===0?null:t.id,links:r===0?t.links||[]:[]};delete s._new,delete s._amountText,delete s._showAll,tt(d,"transactions",s)}),W(),z(),y(`Diviso in ${i.length} movimenti`)}})};a()}function Fa(t,e){let a=!t,o=e||{};t=t?{...t}:{id:Pt(),name:o.note||(o.categoryId?Y(o.categoryId)?.name:"")||"",amount:o.amount||0,type:o.type||"uscita",categoryId:o.categoryId||null,accountId:o.accountId||lt()[0]?.id,toAccountId:o.toAccountId||null,freq:"month",start:o.date||U(),end:"",paused:!1,autoConfirm:!0,variable:!1,nextK:0};let n=()=>{let i=(c,r)=>`<button type="button" class="${t.type===c?"on":""}" data-rt="${c}">${r}</button>`;_t(`<h3>${a?"Nuovo ricorrente":"Ricorrente"}</h3>
+      <div class="seg">${i("uscita","Uscita")}${i("entrata","Entrata")}${i("giroconto","Giroconto")}</div>
+      <label class="f"><span>Nome</span><input class="i" data-r="name" value="${g(t.name)}" placeholder="es. Netflix, Telefono, Stipendio"></label>
+      <label class="f"><span>Importo</span><input class="i num" inputmode="decimal" data-r="amount" value="${t.amount?String(t.amount).replace(".",","):""}"></label>
+      <label class="check"><input type="checkbox" data-rc="variable" ${t.variable?"checked":""}><span>L'importo cambia ogni volta (es. bollette): chiedimi di confermarlo</span></label>
+      ${t.type==="giroconto"?`<label class="f"><span>Da</span><select class="i" data-r="accountId">${et(t.accountId)}</select></label><label class="f"><span>A</span><select class="i" data-r="toAccountId">${et(t.toAccountId,{allowEmpty:!0})}</select></label>`:`<label class="f"><span>Categoria</span><select class="i" data-r="categoryId">${ae(t.type,t.categoryId)}</select></label><label class="f"><span>Conto</span><select class="i" data-r="accountId">${et(t.accountId)}</select></label>`}
+      <label class="f"><span>Frequenza</span><select class="i" data-r="freq">${Object.entries(ea).map(([c,r])=>`<option value="${c}" ${t.freq===c?"selected":""}>${r.label}</option>`).join("")}</select></label>
+      <div class="row" style="gap:10px"><label class="f" style="flex:1"><span>Prima volta</span><input class="i" type="date" data-r="start" value="${t.start}"></label>
+      <label class="f" style="flex:1"><span>Fino a (facoltativo)</span><input class="i" type="date" data-r="end" value="${t.end||""}"></label></div>
+      <label class="check"><input type="checkbox" data-rc="autoConfirm" ${t.autoConfirm?"checked":""}><span>Registra senza chiedere conferma</span></label>
       <button class="btn block" data-a="recSave">Salva</button>
-      ${!isNew ? `<div class="btns" style="justify-content:space-between;margin-top:8px"><button class="btn ghost small" data-a="recPause">${r.paused ? 'Riattiva' : 'Metti in pausa'}</button><button class="btn danger small" data-a="recDel">Elimina</button></div>
-        <p class="small muted">Eliminando il ricorrente, i movimenti già registrati restano.</p>` : ''}`, s => {
-      const read = () => {
-        s.querySelectorAll('[data-r]').forEach(el => { r[el.dataset.r] = el.value; });
-        s.querySelectorAll('[data-rc]').forEach(el => { r[el.dataset.rc] = el.checked; });
-        r.amount = round2(Math.abs(parseAmount(r.amount)) || 0);
-      };
-      s.querySelectorAll('[data-rt]').forEach(b => b.onclick = () => { read(); r.type = b.dataset.rt; if (r.type !== 'giroconto') { const c = cat(r.categoryId); if (c && M.isIncomeCat(S, c.id) !== (r.type === 'entrata')) r.categoryId = null; } draw(); });
-      s.querySelector('[data-a=recSave]').onclick = () => {
-        read();
-        if (!r.name.trim()) return toast('Dai un nome al ricorrente');
-        if (!r.amount) return toast("Scrivi l'importo");
-        if (r.type === 'giroconto' ? (!r.toAccountId || r.toAccountId === r.accountId) : !r.categoryId) return toast(r.type === 'giroconto' ? 'Scegli due conti diversi' : 'Scegli la categoria');
-        const old = byId(S.recurrings, r.id);
-        if (!old || old.start !== r.start || old.freq !== r.freq) {
-          // nuovo calendario: non creare movimenti nel passato oltre a quelli già esistenti
-          // da un movimento appena registrato: si parte dalla scadenza successiva
-          r.nextK = fromTx ? M.firstIndexOnOrAfter(r, M.addDays(fromTx.date, 1)) : 0;
-        }
-        if (r.type === 'giroconto') r.categoryId = null; else r.toAccountId = null;
-        upsert(S, 'recurrings', r);
-        M.runRecurrings(S);
-        closeSheet(); commit(); toast('Ricorrente salvato');
-      };
-      s.querySelector('[data-a=recPause]')?.addEventListener('click', () => { const x = byId(S.recurrings, r.id); if (x.paused) M.resumeRecurring(x); else M.pauseRecurring(x); M.runRecurrings(S); closeSheet(); commit(); toast(x.paused ? 'In pausa: non verranno creati movimenti' : 'Riattivato dalla prossima scadenza'); });
-      s.querySelector('[data-a=recDel]')?.addEventListener('click', () => { if (!confirm('Eliminare questo ricorrente?')) return; remove(S, 'recurrings', r.id); closeSheet(); commit(); });
-    });
-  };
-  draw();
-}
-
-// ---------------- editor conto ----------------
-function openAccEditor(a) {
-  const isNew = !a;
-  a = a ? { ...a } : { id: uid(), name: '', kind: 'banca', opening: 0, order: S.accounts.length, archived: false };
-  const used = !isNew && live(S.transactions).some(t => t.accountId === a.id || t.toAccountId === a.id);
-  openSheet(`<h3>${isNew ? 'Nuovo conto' : esc(a.name)}</h3>
-    ${!isNew ? `<div class="hero" style="margin-bottom:12px"><div class="small muted">Saldo oggi</div><div class="big">${money(M.balance(S, a.id, todayStr()))}</div>
-      <button class="btn ghost small" data-a="accTx">Vedi i movimenti</button> <button class="btn ghost small" data-a="accAdjust">Correggi il saldo…</button></div>` : ''}
-    <label class="f"><span>Nome</span><input class="i" data-k="name" value="${esc(a.name)}" placeholder="es. Conto BPM, Amex, Contanti"></label>
-    <label class="f"><span>Tipo</span><select class="i" data-k="kind">${Object.entries(ACCOUNT_KINDS).map(([k, v]) => `<option value="${k}" ${a.kind === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
-    <label class="f"><span>Saldo al 1° gennaio ${prefs().startYear}</span><input class="i num" inputmode="decimal" data-k="opening" value="${a.opening ? String(a.opening).replace('.', ',') : ''}" placeholder="0,00"></label>
-    <p class="small muted" style="margin-top:-6px">Per una carta di credito: quanto dovevi ancora pagare, con il segno meno (es. −120,50).</p>
-    <label class="check"><input type="checkbox" data-def ${(!isNew && defaultAccount()?.id === a.id) ? 'checked' : ''}><span>Conto predefinito: proposto quando inserisci un movimento</span></label>
+      ${a?"":`<div class="btns" style="justify-content:space-between;margin-top:8px"><button class="btn ghost small" data-a="recPause">${t.paused?"Riattiva":"Metti in pausa"}</button><button class="btn danger small" data-a="recDel">Elimina</button></div>
+        <p class="small muted">Eliminando il ricorrente, i movimenti gi\xE0 registrati restano.</p>`}`,c=>{let r=()=>{c.querySelectorAll("[data-r]").forEach(s=>{t[s.dataset.r]=s.value}),c.querySelectorAll("[data-rc]").forEach(s=>{t[s.dataset.rc]=s.checked}),t.amount=J(Math.abs(ct(t.amount))||0)};c.querySelectorAll("[data-rt]").forEach(s=>s.onclick=()=>{if(r(),t.type=s.dataset.rt,t.type!=="giroconto"){let u=Y(t.categoryId);u&&rt(d,u.id)!==(t.type==="entrata")&&(t.categoryId=null)}n()}),c.querySelector("[data-a=recSave]").onclick=()=>{if(r(),!t.name.trim())return y("Dai un nome al ricorrente");if(!t.amount)return y("Scrivi l'importo");if(t.type==="giroconto"?!t.toAccountId||t.toAccountId===t.accountId:!t.categoryId)return y(t.type==="giroconto"?"Scegli due conti diversi":"Scegli la categoria");let s=G(d.recurrings,t.id);(!s||s.start!==t.start||s.freq!==t.freq)&&(t.nextK=e?be(t,de(e.date,1)):0),t.type==="giroconto"?t.categoryId=null:t.toAccountId=null,tt(d,"recurrings",t),$t(d),W(),z(),y("Ricorrente salvato")},c.querySelector("[data-a=recPause]")?.addEventListener("click",()=>{let s=G(d.recurrings,t.id);s.paused?he(s):ve(s),$t(d),W(),z(),y(s.paused?"In pausa: non verranno creati movimenti":"Riattivato dalla prossima scadenza")}),c.querySelector("[data-a=recDel]")?.addEventListener("click",()=>{confirm("Eliminare questo ricorrente?")&&(Ee(d,"recurrings",t.id),W(),z())})})};n()}function an(t){let e=!t;t=t?{...t}:{id:Pt(),name:"",kind:"banca",opening:0,order:d.accounts.length,archived:!1};let a=!e&&C(d.transactions).some(o=>o.accountId===t.id||o.toAccountId===t.id);_t(`<h3>${e?"Nuovo conto":g(t.name)}</h3>
+    ${e?"":`<div class="hero" style="margin-bottom:12px"><div class="small muted">Saldo oggi</div><div class="big">${h(ht(d,U())[t.id]||0)}</div>
+      <button class="btn ghost small" data-a="accTxS">Vedi i movimenti</button> <button class="btn ghost small" data-a="accAdjust">Aggiorna il saldo\u2026</button></div>`}
+    <label class="f"><span>Nome</span><input class="i" data-k="name" value="${g(t.name)}" placeholder="es. Conto BPM, Amex, Contanti"></label>
+    <label class="f"><span>Tipo</span><select class="i" data-k="kind">${Object.entries(Pa).map(([o,n])=>`<option value="${o}" ${t.kind===o?"selected":""}>${n.label}</option>`).join("")}</select></label>
+    <label class="f"><span>Saldo al 1\xB0 gennaio ${at().startYear}</span><input class="i num" inputmode="decimal" data-k="opening" value="${t.opening?String(t.opening).replace(".",","):""}" placeholder="0,00"></label>
+    <p class="small muted" style="margin-top:-6px">Per una carta di credito: quanto dovevi ancora pagare, con il segno meno (es. \u2212120,50).</p>
+    <label class="check"><input type="checkbox" data-def ${!e&&oe()?.id===t.id?"checked":""}><span>Conto predefinito: proposto quando inserisci un movimento</span></label>
+    <label class="check"><input type="checkbox" data-nototal ${t.noTotal?"checked":""}><span>Escludi dal saldo totale</span></label>
     <button class="btn block" data-a="accSave">Salva</button>
-    ${!isNew ? `<div class="btns" style="justify-content:flex-end;margin-top:8px"><button class="btn danger small" data-a="accDel">${used ? (a.archived ? 'Riattiva' : 'Archivia') : 'Elimina'}</button></div>` : ''}`, s => {
-    const read = () => s.querySelectorAll('[data-k]').forEach(el => { a[el.dataset.k] = el.value; });
-    s.querySelector('[data-a=accSave]').onclick = () => {
-      read();
-      if (!a.name.trim()) return toast('Scrivi il nome del conto');
-      a.opening = round2(parseAmount(a.opening) || 0);
-      upsert(S, 'accounts', a);
-      const def = s.querySelector('[data-def]').checked;
-      const p = prefs();
-      if (def && p.defaultAccountId !== a.id) upsert(S, 'prefs', { ...p, defaultAccountId: a.id });
-      else if (!def && p.defaultAccountId === a.id) upsert(S, 'prefs', { ...p, defaultAccountId: null });
-      closeSheet(); commit();
-    };
-    s.querySelector('[data-a=accDel]')?.addEventListener('click', () => {
-      if (used) { const x = byId(S.accounts, a.id); x.archived = !x.archived; x.updatedAt = M.now(); }
-      else { if (!confirm('Eliminare il conto?')) return; remove(S, 'accounts', a.id); }
-      closeSheet(); commit();
-    });
-    s.querySelector('[data-a=accTx]')?.addEventListener('click', () => { closeSheet(); Object.assign(ui, { view: 'movimenti', facc: a.id, fcat: null }); render(); });
-    s.querySelector('[data-a=accAdjust]')?.addEventListener('click', () => {
-      const cur = M.balance(S, a.id, todayStr());
-      const v = prompt(`Saldo reale di ${a.name} oggi (secondo la banca o contando i contanti):`, String(cur).replace('.', ','));
-      if (v == null) return;
-      const real = parseAmount(v); if (isNaN(real)) return toast('Importo non valido');
-      const diff = round2(real - cur); if (!diff) return toast('Il saldo è già giusto');
-      const varie = live(S.categories).find(c => c.code === (diff > 0 ? 'riv' : 'var') && !c.parentId);
-      upsert(S, 'transactions', { id: uid(), date: todayStr(), amount: Math.abs(diff), type: diff > 0 ? 'entrata' : 'uscita', categoryId: varie?.id || null, accountId: a.id, note: 'Correzione saldo', status: 'ok', source: { kind: 'adjust' } });
-      closeSheet(); commit(); toast(`Registrata una correzione di ${money(diff)} (${diff > 0 ? 'Ricavi vari' : 'Varie'}): puoi cambiarne la categoria.`);
-    });
-  });
-}
-
-// ---------------- editor categoria ----------------
-function openCatEditor(c) {
-  const isNew = !c;
-  c = c ? { ...c } : { id: uid(), name: '', icon: '', section: 'UO', code: '', parentId: null, archived: false };
-  const n = live(S.transactions).filter(t => t.categoryId === c.id).length;
-  openSheet(`<h3>${isNew ? 'Nuova categoria' : esc(c.name)}</h3>
-    <div class="row" style="gap:10px"><label class="f" style="width:80px"><span>Icona</span><input class="i" data-k="icon" value="${esc(c.icon || '')}" maxlength="4" style="text-align:center;font-size:20px" placeholder="🏷️"></label>
-    <label class="f" style="flex:1"><span>Nome</span><input class="i" data-k="name" value="${esc(c.name)}" placeholder="es. Benzina, Studio, Ospiti"></label></div>
-    <label class="f"><span>Tipo</span><select class="i" data-k="section">${Object.entries(SECTIONS).map(([k, v]) => `<option value="${k}" ${c.section === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
-    <label class="f"><span>Codice nel rendiconto (facoltativo)</span><input class="i" data-k="code" value="${esc(c.code || '')}" maxlength="6" placeholder="si crea da solo"></label>
-    ${!isNew && n ? `<label class="f"><span>Unisci a un'altra categoria</span><select class="i" data-k="mergeInto"><option value="">— no —</option>${live(S.categories).filter(x => x.id !== c.id && !x.archived && SECTIONS[x.section].income === SECTIONS[c.section].income).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(x => `<option value="${x.id}">${esc(x.icon || '')} ${esc(x.name)}</option>`).join('')}</select></label>
-      <p class="small muted" style="margin-top:-6px">Sposta i ${n} movimenti di questa categoria in quella scelta e archivia questa.</p>` : ''}
+    ${e?"":`<div class="btns" style="justify-content:flex-end;margin-top:8px"><button class="btn danger small" data-a="accDel">${a?t.archived?"Riattiva":"Archivia":"Elimina"}</button></div>
+      ${a&&!t.archived?'<p class="small muted">Un conto con movimenti non si pu\xF2 eliminare: archiviandolo sparisce dalle scelte, ma i movimenti restano nel rendiconto.</p>':""}`}`,o=>{let n=()=>o.querySelectorAll("[data-k]").forEach(i=>{t[i.dataset.k]=i.value});o.querySelector("[data-a=accSave]").onclick=()=>{if(n(),!t.name.trim())return y("Scrivi il nome del conto");t.opening=J(ct(t.opening)||0),t.noTotal=o.querySelector("[data-nototal]").checked,tt(d,"accounts",t);let i=o.querySelector("[data-def]").checked,c=at();i&&c.defaultAccountId!==t.id?tt(d,"prefs",{...c,defaultAccountId:t.id}):!i&&c.defaultAccountId===t.id&&tt(d,"prefs",{...c,defaultAccountId:null}),W(),z()},o.querySelector("[data-a=accDel]")?.addEventListener("click",()=>{if(a){let i=G(d.accounts,t.id);i.archived=!i.archived,i.updatedAt=M()}else{if(!confirm("Eliminare il conto?"))return;Ee(d,"accounts",t.id)}W(),z()}),o.querySelector("[data-a=accTxS]")?.addEventListener("click",()=>{W(),Xa(t.id)}),o.querySelector("[data-a=accAdjust]")?.addEventListener("click",()=>oa({accountId:t.id}))})}function Xa(t){Object.assign(p,{view:"movimenti",facc:t,fcat:"",ftype:"all",fq:"",mperiod:"month",month:U().slice(0,7)}),window.scrollTo(0,0),S()}function oa({accountId:t,tx:e}={}){let a=!!e,o=e?e.accountId:t||oe()?.id,n=()=>{let i=ht(d,U())[o]||0;_t(a?`<h3>Rettifica del saldo</h3>
+        <p class="small muted" style="margin-top:0">${g(mt(o)?.name||"")}: corregge il saldo senza entrare nel rendiconto.</p>
+        <label class="f"><span>Importo della rettifica (con il segno meno se riduce il saldo)</span><input class="i num" inputmode="decimal" data-r="amount" value="${String(e.amount).replace(".",",")}"></label>
+        <label class="f"><span>Data</span><input class="i" type="date" data-r="date" value="${e.date}"></label>
+        <label class="f"><span>Nota</span><input class="i" data-r="note" value="${g(e.note||"")}"></label>
+        <button class="btn block" data-a="retSave">Salva</button>
+        <div class="btns" style="justify-content:flex-end;margin-top:8px"><button class="btn danger small" data-a="delTx" data-id="${e.id}">Elimina</button></div>`:`<h3>Aggiorna un saldo</h3>
+        <label class="f"><span>Conto</span><select class="i" data-r="acc">${et(o)}</select></label>
+        <p style="margin:0 0 12px">Saldo secondo 10%: <b>${h(i)}</b></p>
+        <label class="f"><span>Saldo reale oggi (secondo la banca, o contando i contanti)</span><input class="i num amount" style="font-size:26px" inputmode="decimal" data-r="real" placeholder="${String(i).replace(".",",")}"></label>
+        <p class="small" data-diff style="min-height:1.4em"></p>
+        <label class="f"><span>Nota (facoltativa)</span><input class="i" data-r="note" placeholder="es. allineamento con l'estratto conto"></label>
+        <button class="btn block" data-a="retSave">Registra la rettifica</button>
+        <p class="small muted">La differenza viene registrata come <b>rettifica</b>: cambia il saldo del conto ma non entra nel rendiconto per l'economo.</p>`,c=>{let r=u=>c.querySelector(`[data-r=${u}]`)?.value;c.querySelector("[data-r=acc]")?.addEventListener("change",u=>{o=u.target.value,n()});let s=c.querySelector("[data-r=real]");s?.addEventListener("input",()=>{let u=ct(s.value);c.querySelector("[data-diff]").innerHTML=isNaN(u)?"":`Rettifica: <b class="${u-i>=0?"in":"out"}">${u-i>=0?"+":"\u2212"}${h(Math.abs(J(u-i)))}</b>`}),s&&setTimeout(()=>s.focus(),250),c.querySelector("[data-a=retSave]").onclick=()=>{if(a){let f=J(ct(r("amount")));if(!f)return y("Scrivi l'importo");tt(d,"transactions",{...e,amount:f,date:r("date")||e.date,note:r("note")||""}),W(),z(),y("Rettifica salvata");return}let u=ct(r("real"));if(isNaN(u))return y("Scrivi il saldo reale");let l=J(u-i);if(!l)return y("Il saldo \xE8 gi\xE0 giusto");tt(d,"transactions",{id:Pt(),date:U(),amount:l,type:"rettifica",accountId:o,categoryId:null,note:r("note")||"",status:"ok",source:{kind:"adjust"}}),W(),z(),y(`Saldo di ${mt(o)?.name||""} aggiornato: rettifica di ${l>0?"+":"\u2212"}${h(Math.abs(l))}`)}})};n()}function on(t){let e=!t;t=t?{...t}:{id:Pt(),name:"",icon:"",section:"UO",code:"",parentId:null,archived:!1};let a=C(d.transactions).filter(o=>o.categoryId===t.id).length;_t(`<h3>${e?"Nuova categoria":g(t.name)}</h3>
+    <div class="row" style="gap:10px"><label class="f" style="width:80px"><span>Icona</span><input class="i" data-k="icon" value="${g(t.icon||"")}" maxlength="4" style="text-align:center;font-size:20px" placeholder="\u{1F3F7}\uFE0F"></label>
+    <label class="f" style="flex:1"><span>Nome</span><input class="i" data-k="name" value="${g(t.name)}" placeholder="es. Benzina, Studio, Ospiti"></label></div>
+    <label class="f"><span>Tipo</span><select class="i" data-k="section">${Object.entries(st).map(([o,n])=>`<option value="${o}" ${t.section===o?"selected":""}>${n.label}</option>`).join("")}</select></label>
+    <label class="f"><span>Codice nel rendiconto (facoltativo)</span><input class="i" data-k="code" value="${g(t.code||"")}" maxlength="6" placeholder="si crea da solo"></label>
+    ${!e&&a?`<label class="f"><span>Unisci a un'altra categoria</span><select class="i" data-k="mergeInto"><option value="">\u2014 no \u2014</option>${C(d.categories).filter(o=>o.id!==t.id&&!o.archived&&st[o.section].income===st[t.section].income).sort((o,n)=>(o.order??0)-(n.order??0)).map(o=>`<option value="${o.id}">${g(o.icon||"")} ${g(o.name)}</option>`).join("")}</select></label>
+      <p class="small muted" style="margin-top:-6px">Sposta i ${a} movimenti di questa categoria in quella scelta e archivia questa.</p>`:""}
     <button class="btn block" data-a="catSave">Salva</button>
-    ${!isNew ? `<div class="btns" style="justify-content:flex-end;margin-top:8px"><button class="btn danger small" data-a="catArch">${c.archived ? 'Riattiva' : (n ? 'Archivia' : 'Elimina')}</button></div>
-      ${n ? '<p class="small muted">Una categoria archiviata non compare più nelle scelte; i movimenti passati restano.</p>' : ''}` : ''}`, s => {
-    s.querySelector('[data-a=catSave]').onclick = () => {
-      const v = {}; s.querySelectorAll('[data-k]').forEach(el => { v[el.dataset.k] = el.value; });
-      if (!v.name.trim()) return toast('Scrivi il nome');
-      let code = (v.code || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-      if (!code) {
-        const base = v.name.normalize('NFD').replace(/[^a-zA-Z]/g, '').toLowerCase().slice(0, 3) || 'cat';
-        code = base; let i = 2;
-        while (live(S.categories).some(x => x.code === code && x.id !== c.id)) code = base.slice(0, 2) + i++;
-      }
-      if (live(S.categories).some(x => x.code === code && x.id !== c.id)) return toast('Codice già usato da un\'altra categoria');
-      if (v.mergeInto) {
-        const into = byId(S.categories, v.mergeInto);
-        if (!confirm(`Spostare i ${n} movimenti in «${into.name}» e archiviare «${c.name}»?`)) return;
-        for (const t of live(S.transactions)) if (t.categoryId === c.id) { t.categoryId = into.id; t.updatedAt = M.now(); }
-        for (const r of live(S.recurrings)) if (r.categoryId === c.id) { r.categoryId = into.id; r.updatedAt = M.now(); }
-        for (const r of live(S.rules)) if (r.categoryId === c.id) { r.categoryId = into.id; r.updatedAt = M.now(); }
-        c.archived = true;
-      }
-      const secChanged = c.section !== v.section;
-      Object.assign(c, { name: v.name.trim(), icon: v.icon.trim(), section: v.section, code, parentId: null });
-      // le nuove categorie vanno prima di «Altro», che resta in fondo
-      if (isNew || secChanged) c.order = Math.max(0, ...live(S.categories).filter(x => x.section === v.section && x.id !== c.id && !['var', 'riv'].includes(x.code)).map(x => x.order ?? 0)) + 0.01 + Math.random() / 1000;
-      upsert(S, 'categories', c); closeSheet(); commit();
-    };
-    s.querySelector('[data-a=catArch]')?.addEventListener('click', () => {
-      const x = S.categories.find(y => y.id === c.id);
-      if (!n && !x.archived) { if (!confirm('Eliminare la categoria?')) return; remove(S, 'categories', c.id); }
-      else { x.archived = !x.archived; x.updatedAt = M.now(); }
-      closeSheet(); commit();
-    });
-  });
-}
-
-// ---------------- sincronizzazione ----------------
-let syncing = false;
-async function sync(interactive) {
-  const cid = clientId();
-  if (!cid || syncing) return;
-  try {
-    if (!Drive.isLinked()) {
-      if (!interactive) { ui.sync = localStorage.getItem('10p-drive-ok') ? 'need' : 'off'; render(); return; }
-      await Drive.connect(cid, { first: !localStorage.getItem('10p-drive-ok') });
-      localStorage.setItem('10p-drive-ok', '1');
-      Drive.whoAmI().then(u => { if (u) { ui.driveUser = u.emailAddress; } });
-    }
-    syncing = true; ui.sync = 'busy'; ui.keepScroll = true; render();
-    const { file, data } = await Drive.download();
-    if (data && data.version) { S = M.mergeStates(S, data); M.upgradeCategories(S); }
-    M.runRecurrings(S);
-    await idbSet('state', S);
-    await Drive.upload(file?.id, S);
-    try { await Drive.weeklyBackup(S); } catch { /* la copia non è essenziale */ }
-    localStorage.setItem('10p-last-sync', String(Date.now()));
-    ui.sync = 'ok';
-  } catch (e) {
-    ui.sync = e.needAuth ? 'need' : 'err'; ui.syncMsg = e.message;
-    if (e.needAuth) localStorage.setItem('10p-drive-ok', '1');
-    if (interactive && !e.needAuth) toast(e.message);
-  } finally {
-    syncing = false; ui.keepScroll = true; render();
-  }
-}
-
-// ---------------- azioni ----------------
-const actions = {
-  go: el => { ui.view = el.dataset.v; if (ui.view === 'movimenti') { ui.fcat = null; } if (ui.view !== 'importa') importState = null; window.scrollTo(0, 0); render(); },
-  newTx: () => openTxEditor(null),
-  editTx: el => { const t = byId(S.transactions, el.dataset.id); if (t) openTxEditor(t); },
-  delTx: el => {
-    const t = byId(S.transactions, el.dataset.id); if (!t) return;
-    remove(S, 'transactions', t.id); closeSheet(); ui.keepScroll = true; commit();
-    toast('Movimento eliminato', () => { t.deleted = false; t.updatedAt = M.now(); commit(); });
-  },
-  edType: el => { readEditor(); ed.type = el.dataset.v; if (ed.categoryId && ed.type !== 'giroconto' && M.isIncomeCat(S, ed.categoryId) !== (ed.type === 'entrata')) ed.categoryId = null; drawTxEditor(); },
-  edCat: el => { readEditor(); ed.categoryId = el.dataset.id; drawTxEditor(); },
-  edAllCats: () => { readEditor(); ed._showAll = true; drawTxEditor(); },
-  edSave: () => saveEditor(),
-  edSplit: () => openSplit(),
-  edRepeat: () => { readEditor(); if (!ed.amount) return toast("Scrivi prima l'importo"); const base = { ...ed }; saveEditor(); if (byId(S.transactions, base.id)) openRecEditor(null, base); },
-  month: el => { const [y, m] = ui.month.split('-').map(Number); const d = new Date(y, m - 1 + Number(el.dataset.d), 15); ui.month = `${d.getFullYear()}-${M.pad(d.getMonth() + 1)}`; render(); },
-  ftype: el => { ui.ftype = el.dataset.v; render(); },
-  clearCat: () => { ui.fcat = null; render(); },
-  voceTx: el => { Object.assign(ui, { view: 'movimenti', fcat: el.dataset.id, fyear: ui.year, ftype: 'all', facc: '' }); window.scrollTo(0, 0); render(); },
-  confirmOne: el => {
-    const t = byId(S.transactions, el.dataset.id); if (!t || !isComplete(t)) return;
-    t.status = 'ok'; t.updatedAt = M.now(); I.learn(S, t);
-    const n = I.applyLearned(S);
-    ui.keepScroll = true; commit();
-    if (n) toast(`Ho proposto la stessa categoria per ${n} moviment${n === 1 ? 'o simile' : 'i simili'}`);
-  },
-  confirmAll: () => {
-    const list = pendingTx().filter(isComplete);
-    list.forEach(t => { t.status = 'ok'; t.updatedAt = M.now(); I.learn(S, t); });
-    I.applyLearned(S);
-    commit(); toast(`${list.length} movimenti confermati`);
-  },
-  inType: el => {
-    const t = byId(S.transactions, el.dataset.id); if (!t) return;
-    const fixed = t.importAccountId || t.accountId;
-    const dir = t.importDir || (t.type === 'entrata' ? 'in' : 'out');
-    if (el.dataset.v === 'giroconto') {
-      t.type = 'giroconto'; t.categoryId = null;
-      if (dir === 'in') { t.toAccountId = fixed; t.accountId = null; } else { t.accountId = fixed; t.toAccountId = null; }
-    } else {
-      t.type = el.dataset.v; t.accountId = fixed; t.toAccountId = null; t.categoryId = null;
-    }
-    t.importAccountId = fixed; t.importDir = dir; t.updatedAt = M.now();
-    ui.keepScroll = true; commit();
-  },
-  racc: el => {
-    const ex = rExcluded(); const id = el.dataset.id;
-    if (ex.has(id)) ex.delete(id); else {
-      if (live(S.accounts).filter(a => !ex.has(a.id)).length <= 1) return toast('Lascia almeno un conto selezionato');
-      ex.add(id);
-    }
-    localStorage.setItem('10p-rexcl', JSON.stringify([...ex])); ui.keepScroll = true; render();
-  },
-  raccAll: () => { ui.rexcl = new Set(); localStorage.setItem('10p-rexcl', '[]'); ui.keepScroll = true; render(); },
-  rtab: el => { ui.rtab = el.dataset.v; render(); },
-  export: async () => {
-    try {
-      toast('Preparo il file Excel…');
-      const hasNext = M.voci(S).some(v => M.budgetFor(S, ui.year + 1, v.id));
-      const { buffer, fileName } = await exportXlsx(S, ui.year, rAccs());
-      if (!hasNext) setTimeout(() => toast(`Il preventivo ${ui.year + 1} è vuoto: puoi compilarlo scegliendo il ${ui.year + 1} → Preventivo.`), 1200);
-      download(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName);
-    } catch (e) { toast('Esportazione non riuscita: ' + e.message); }
-  },
-  print: () => window.print(),
-  copyBudget: el => {
-    const y = Number(el.dataset.y); const R = M.rendiconto(S, y - 1);
-    if (!Object.values(R.totals).some(Boolean)) return toast(`Nessun dato per il ${y - 1}`);
-    for (const v of M.voci(S)) M.setBudget(S, y, v.id, Math.round(R.totals[v.id] || 0));
-    commit(); toast('Preventivo copiato dal consuntivo');
-  },
-  togglePause: el => { const r = byId(S.recurrings, el.dataset.id); if (r.paused) M.resumeRecurring(r); else M.pauseRecurring(r); M.runRecurrings(S); ui.keepScroll = true; commit(); toast(r.paused ? `${r.name}: in pausa` : `${r.name}: riattivato dalla prossima scadenza`); },
-  editRec: el => openRecEditor(el.dataset.id ? byId(S.recurrings, el.dataset.id) : null),
-  doImport: () => {
-    const prep = importState?.prep; if (!prep) return;
-    const res = I.commitImport(S, prep, { format: importState.parsed.format, fileName: importState.fileName });
-    importState = null;
-    ui.view = 'inbox';
-    commit();
-    toast(`${res.created} movimenti da confermare${res.linked ? `, ${res.linked} abbinati a movimenti già presenti` : ''}`);
-  },
-  doImportApp: () => {
-    const st = importState; if (!st?.prep) return;
-    if (Object.values(st.map.accounts).some(v => !v)) return toast('Scegli il conto per ogni conto della vecchia app');
-    const res = I.commitAppImport(S, st.parsed, st.prep, st.map, { confirmed: st.confirmed !== false, fileName: st.fileName });
-    importState = null;
-    const pend = pendingTx().length;
-    ui.view = pend ? 'inbox' : 'movimenti';
-    commit();
-    toast(`${res.created} movimenti importati con la loro categoria`);
-  },
-  undoImport: el => {
-    const g = importGroups().find(x => x.key === el.dataset.k); if (!g) return;
-    if (!confirm(`Eliminare i ${g.n} movimenti arrivati da «${g.file}»?`)) return;
-    const list = live(S.transactions).filter(t => t.source?.kind === 'import' && ((t.source.file || 'file senza nome') + '|' + (t.source.format || '')) === g.key);
-    list.forEach(t => { t.deleted = true; t.updatedAt = M.now(); });
-    ui.keepScroll = true; commit();
-    toast(`${list.length} movimenti eliminati`, () => { list.forEach(t => { t.deleted = false; t.updatedAt = M.now(); }); commit(); });
-  },
-  openAcc: el => openAccEditor(el.dataset.id ? byId(S.accounts, el.dataset.id) : null),
-  editCat: el => openCatEditor(el.dataset.id ? S.categories.find(c => c.id === el.dataset.id) : null),
-  syncNow: () => { if (!clientId()) { ui.view = 'drive'; render(); return; } sync(true); },
-  driveOff: async () => { await Drive.disconnect(); localStorage.removeItem('10p-drive-ok'); ui.sync = 'off'; render(); toast('Google Drive scollegato da questo dispositivo'); },
-  listBackups: async () => {
-    const box = document.getElementById('bk');
-    try {
-      if (!Drive.isLinked()) await Drive.connect(clientId());
-      const list = await Drive.backupsList();
-      box.innerHTML = list.length ? `<div class="list" style="margin-top:10px">${list.map(f => `<div class="item" style="cursor:default"><span class="tx"><div class="t">${esc(f.name.replace('backup-', '').replace('.json', ''))}</div></span><button class="btn sec small" data-a="restoreBk" data-id="${f.id}">Ripristina</button></div>`).join('')}</div>` : '<p class="small muted">Ancora nessuna copia.</p>';
-    } catch (e) { box.innerHTML = `<p class="small out">${esc(e.message)}</p>`; }
-  },
-  restoreBk: async el => {
-    if (!confirm('Ripristinare questa copia? I dati attuali verranno sostituiti (su tutti i dispositivi collegati).')) return;
-    try {
-      const data = await Drive.readBackup(el.dataset.id);
-      replaceAll(data);
-      toast('Copia ripristinata');
-    } catch (e) { toast(e.message); }
-  },
-  exportJson: () => download(new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' }), `10percento-copia-${todayStr()}.json`),
-  onbDrive: async () => {
-    // stato vuoto con le sole categorie predefinite (stessi identificativi su tutti i dispositivi)
-    S = M.emptyState(); S.categories = M.defaultCategories();
-    await sync(true);
-    if (ui.sync !== 'ok') { S = null; render(); if (ui.sync === 'need') toast('Accesso a Google non completato: riprova.'); return; }
-    if (!live(S.prefs).length) { S = null; render(); toast('Su Google Drive non ho trovato dati di 10% per questo account.'); }
-    else { ui.view = 'home'; persist(); render(); toast('Dati recuperati da Google Drive'); }
-  },
-  hideInstall: () => { localStorage.setItem('10p-hide-install', '1'); render(); },
-  clearClientId: () => { localStorage.removeItem('10p-client-id'); render(); },
-};
-
-// Sostituzione completa (ripristino): marca come più recenti tutti i dati della copia
-function replaceAll(data) {
-  if (!data || !data.version || !Array.isArray(data.transactions)) throw new Error('File non valido');
-  const t = M.now();
-  const fresh = M.emptyState();
-  for (const c of M.COLLECTIONS) {
-    const incoming = (data[c] || []).map(r => ({ ...r, updatedAt: t }));
-    const ids = new Set(incoming.map(r => r.id));
-    const gone = (S?.[c] || []).filter(r => !ids.has(r.id)).map(r => ({ ...r, deleted: true, updatedAt: t }));
-    fresh[c] = incoming.concat(gone);
-  }
-  S = fresh;
-  persist(); render();
-}
-
-function download(blob, name) {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  document.body.appendChild(a); a.click();
-  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
-}
-
-// ---------------- eventi ----------------
-document.addEventListener('click', e => {
-  const el = e.target.closest('[data-a]');
-  if (!el || el.tagName === 'SELECT' || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return;
-  const fn = actions[el.dataset.a];
-  if (fn) { e.preventDefault(); fn(el); }
-});
-
-document.addEventListener('change', async e => {
-  const el = e.target;
-  // modifiche dirette nella pagina "Da confermare"
-  if (el.dataset.a === 'inCat') { const t = byId(S.transactions, el.dataset.id); t.categoryId = el.value || null; t.updatedAt = M.now(); ui.keepScroll = true; commit(); return; }
-  if (el.dataset.a === 'inGiroAcc') {
-    const t = byId(S.transactions, el.dataset.id);
-    if (t.importDir === 'in') t.accountId = el.value || null; else t.toAccountId = el.value || null;
-    t.updatedAt = M.now(); ui.keepScroll = true; commit(); return;
-  }
-  if (el.dataset.a === 'mapCat') { importState.map.cats[el.dataset.k] = el.value || null; return; }
-  if (el.dataset.a === 'mapAcc') { importState.map.accounts[el.dataset.k] = el.value || null; return; }
-  if (el.dataset.on === 'appConfirmed') { importState.confirmed = el.checked; return; }
-  if (el.dataset.a === 'budget') { M.setBudget(S, ui.year, el.dataset.id, parseAmount(el.value) || 0); ui.keepScroll = true; commit(); return; }
-  if (el.dataset.a === 'notaNum' || el.dataset.a === 'notaTxt') {
-    const n = M.noteFor(S, ui.year);
-    const rec = { ...n, f: { ...(n.f || {}) } };
-    rec.f[el.dataset.k] = el.dataset.a === 'notaNum' ? (el.value.trim() === '' ? '' : round2(parseAmount(el.value) || 0)) : el.value;
-    upsert(S, 'notes', rec); ui.keepScroll = true; commit(); return;
-  }
-  const on = el.dataset.on;
-  if (!on) return;
-  if (on === 'facc') { ui.facc = el.value; render(); }
-  if (on === 'year') { ui.year = Number(el.value); render(); }
-  if (on === 'importAcc') { importState.accountId = el.value; render(); }
-  if (on === 'clientId') { if (el.value.trim()) { localStorage.setItem('10p-client-id', el.value.trim()); render(); } }
-  if (on === 'importFile') {
-    const file = el.files[0]; if (!file) return;
-    importState = { fileName: file.name };
-    try {
-      const parsed = await I.readFile(file);
-      if (!parsed || !parsed.rows.length) throw new Error('Non ho trovato movimenti in questo file. Se è di una banca diversa, mandalo a chi ti ha dato l\'app.');
-      importState.parsed = parsed;
-      const accs = accounts();
-      const pick = parsed.format === 'amex' ? accs.find(a => a.kind === 'carta' && /amex|american/i.test(a.name)) || accs.find(a => a.kind === 'carta')
-        : parsed.format === 'bpm' ? accs.find(a => a.kind === 'banca' && /bpm|banco/i.test(a.name)) || accs.find(a => a.kind === 'banca') : accs.find(a => a.kind === 'banca');
-      importState.accountId = (pick || accs[0]).id;
-    } catch (err) { importState.error = err.message; }
-    render();
-  }
-  if (on === 'importJson') {
-    const file = el.files[0]; if (!file) return;
-    try {
-      const data = JSON.parse(await file.text());
-      if (S && live(S.prefs).length && !confirm('Sostituire tutti i dati attuali con quelli del file?')) return;
-      replaceAll(data); toast('Dati ripristinati');
-    } catch (err) { toast('File non valido: ' + err.message); }
-  }
-});
-
-document.addEventListener('input', e => {
-  if (e.target.dataset.on === 'fq') {
-    ui.fq = e.target.value;
-    clearTimeout(ui._qt);
-    ui._qt = setTimeout(() => { const pos = e.target.selectionStart; ui.keepScroll = true; render(); const s = document.querySelector('[data-on=fq]'); if (s) { s.focus(); s.setSelectionRange(pos, pos); } }, 250);
-  }
-});
-
-document.addEventListener('submit', e => {
-  const form = e.target.closest('form[data-form]');
-  if (!form) return;
-  e.preventDefault();
-  const fd = new FormData(form);
-  if (form.dataset.form === 'onboarding') {
-    const accs = [];
-    for (let i = 0; i < 10; i++) {
-      if (!fd.has('n' + i)) continue;
-      if (fd.get('use' + i)) accs.push({ name: fd.get('n' + i), kind: fd.get('k' + i), opening: parseAmount(fd.get('op' + i)) || 0 });
-    }
-    if (!accs.length) accs.push({ name: 'Contanti', kind: 'cassa', opening: 0 });
-    S = M.createInitialState({ name: String(fd.get('name')).trim(), startYear: Number(fd.get('startYear')) || 2027, accounts: accs });
-    ui.view = 'home'; commit();
-  }
-  if (form.dataset.form === 'profilo') {
-    const p = { ...prefs(), name: String(fd.get('name')).trim(), startYear: Number(fd.get('startYear')) || prefs().startYear };
-    upsert(S, 'prefs', p); ui.view = 'altro'; commit(); toast('Salvato');
-  }
-});
-
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && S) {
-    const n = M.runRecurrings(S);
-    if (n) commit();
-    if (Drive.isLinked()) sync(false);
-  }
-});
-
-// ---------------- avvio ----------------
-(async function start() {
-  try { S = await idbGet('state'); } catch { S = null; }
-  if (S) {
-    // aggiunge eventuali raccolte nuove
-    for (const c of M.COLLECTIONS) if (!Array.isArray(S[c])) S[c] = [];
-    if (M.upgradeCategories(S)) persist();
-    if (M.runRecurrings(S)) persist();
-  }
-  if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-  ui.sync = clientId() ? (Drive.isLinked() ? 'ok' : (localStorage.getItem('10p-drive-ok') ? 'need' : 'off')) : 'off';
-  render();
-  if (Drive.isLinked()) sync(false);
-  // sincronizzazione periodica mentre l'app è aperta
-  setInterval(() => { if (document.visibilityState === 'visible' && Drive.isLinked() && navigator.onLine !== false) sync(false); }, 5 * 60 * 1000);
-  window.addEventListener('online', () => { if (Drive.isLinked()) sync(false); });
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    const hadController = !!navigator.serviceWorker.controller;
-    navigator.serviceWorker.register('sw.js').then(reg => reg.update().catch(() => {})).catch(() => {});
-    // una nuova versione è stata scaricata: si usa riaprendo l'app (o subito, toccando Aggiorna)
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController) toast('È disponibile una nuova versione di 10%.', () => location.reload(), 'Aggiorna', 15000);
-    });
-  }
-})();
-
-// per i test
-window.__10p = { get state() { return S; }, M, I };
+    ${e?"":`<div class="btns" style="justify-content:flex-end;margin-top:8px"><button class="btn danger small" data-a="catArch">${t.archived?"Riattiva":a?"Archivia":"Elimina"}</button></div>
+      ${a?'<p class="small muted">Una categoria archiviata non compare pi\xF9 nelle scelte; i movimenti passati restano.</p>':""}`}`,o=>{o.querySelector("[data-a=catSave]").onclick=()=>{let n={};if(o.querySelectorAll("[data-k]").forEach(r=>{n[r.dataset.k]=r.value}),!n.name.trim())return y("Scrivi il nome");let i=(n.code||"").trim().toLowerCase().replace(/[^a-z0-9]/g,"");if(!i){let r=n.name.normalize("NFD").replace(/[^a-zA-Z]/g,"").toLowerCase().slice(0,3)||"cat";i=r;let s=2;for(;C(d.categories).some(u=>u.code===i&&u.id!==t.id);)i=r.slice(0,2)+s++}if(C(d.categories).some(r=>r.code===i&&r.id!==t.id))return y("Codice gi\xE0 usato da un'altra categoria");if(n.mergeInto){let r=G(d.categories,n.mergeInto);if(!confirm(`Spostare i ${a} movimenti in \xAB${r.name}\xBB e archiviare \xAB${t.name}\xBB?`))return;for(let s of C(d.transactions))s.categoryId===t.id&&(s.categoryId=r.id,s.updatedAt=M());for(let s of C(d.recurrings))s.categoryId===t.id&&(s.categoryId=r.id,s.updatedAt=M());for(let s of C(d.rules))s.categoryId===t.id&&(s.categoryId=r.id,s.updatedAt=M());t.archived=!0}let c=t.section!==n.section;Object.assign(t,{name:n.name.trim(),icon:n.icon.trim(),section:n.section,code:i,parentId:null}),(e||c)&&(t.order=Math.max(0,...C(d.categories).filter(r=>r.section===n.section&&r.id!==t.id&&!["var","riv"].includes(r.code)).map(r=>r.order??0))+.01+Math.random()/1e3),tt(d,"categories",t),W(),z()},o.querySelector("[data-a=catArch]")?.addEventListener("click",()=>{let n=d.categories.find(i=>i.id===t.id);if(!a&&!n.archived){if(!confirm("Eliminare la categoria?"))return;Ee(d,"categories",t.id)}else n.archived=!n.archived,n.updatedAt=M();W(),z()})})}var Ze=!1;async function kt(t){let e=ft();if(!(!e||Ze))try{if(!V()){if(!t){p.sync=localStorage.getItem("10p-drive-ok")?"need":"off",S();return}await Ve(e,{first:!localStorage.getItem("10p-drive-ok")}),localStorage.setItem("10p-drive-ok","1"),Ta().then(n=>{n&&(p.driveUser=n.emailAddress)})}Ze=!0,p.sync="busy",p.keepScroll=!0,S();let{file:a,data:o}=await Ca();o&&o.version&&(d=Me(d,o),ue(d)),$t(d),await Ga("state",d),await ka(a?.id,d);try{await Ea(d)}catch{}localStorage.setItem("10p-last-sync",String(Date.now())),p.sync="ok"}catch(a){p.sync=a.needAuth?"need":"err",p.syncMsg=a.message,a.needAuth&&localStorage.setItem("10p-drive-ok","1"),t&&!a.needAuth&&y(a.message)}finally{Ze=!1,p.keepScroll=!0,S()}}var nn={go:t=>{let e=t.dataset.v;e==="movimenti"&&t.closest("nav")&&Object.assign(p,{fcat:"",facc:"",fq:"",ftype:"all"}),p.view=e,e!=="importa"&&(D=null),window.scrollTo(0,0),S()},homeDir:()=>{p.homeDir=p.homeDir==="entrata"?"uscita":"entrata",p.keepScroll=!0,S()},catTx:t=>{let e=Y(t.dataset.id),a=e&&rt(d,e.id)?"entrata":"uscita";Object.assign(p,{view:"movimenti",fcat:t.dataset.id,ftype:a,facc:"",fq:""}),t.dataset.m?Object.assign(p,{mperiod:"month",month:t.dataset.m}):Object.assign(p,{mperiod:"year",myear:Number(t.dataset.y)}),window.scrollTo(0,0),S()},mperiod:t=>{p.mperiod=t.dataset.v,p.mperiod==="year"?p.myear=Number(p.month.slice(0,4)):p.month.startsWith(String(p.myear))||(p.month=p.myear===Number(U().slice(0,4))?U().slice(0,7):`${p.myear}-12`),S()},clearAcc:()=>{p.facc="",S()},accTx:t=>Xa(t.dataset.id),newGiro:()=>Xe(null,{type:"giroconto",accountId:lt().find(t=>t.kind==="banca")?.id||oe()?.id,toAccountId:null}),rettifica:()=>oa({}),newTx:()=>Xe(null),editTx:t=>{let e=G(d.transactions,t.dataset.id);e&&Xe(e)},delTx:t=>{let e=G(d.transactions,t.dataset.id);e&&(Ee(d,"transactions",e.id),W(),p.keepScroll=!0,z(),y("Movimento eliminato",()=>{e.deleted=!1,e.updatedAt=M(),z()}))},edType:t=>{Ft(),O.type=t.dataset.v,O.categoryId&&O.type!=="giroconto"&&rt(d,O.categoryId)!==(O.type==="entrata")&&(O.categoryId=null),Ce()},edCat:t=>{Ft(),O.categoryId=t.dataset.id,Ce()},edAllCats:()=>{Ft(),O._showAll=!0,Ce()},edSave:()=>Ua(),edSplit:()=>en(),edRepeat:()=>{if(Ft(),!O.amount)return y("Scrivi prima l'importo");let t={...O};Ua(),G(d.transactions,t.id)&&Fa(null,t)},month:t=>{if(p.mperiod==="year"){p.myear+=Number(t.dataset.d),S();return}let[e,a]=p.month.split("-").map(Number),o=new Date(e,a-1+Number(t.dataset.d),15);p.month=`${o.getFullYear()}-${F(o.getMonth()+1)}`,S()},ftype:t=>{p.ftype=t.dataset.v,p.fcat&&(p.ftype==="giroconto"||p.ftype!=="all"&&rt(d,p.fcat)!==(p.ftype==="entrata"))&&(p.fcat=""),S()},voceTx:t=>{let e=Y(t.dataset.id);Object.assign(p,{view:"movimenti",fcat:t.dataset.id,mperiod:"year",myear:p.year,ftype:e&&rt(d,e.id)?"entrata":"uscita",facc:"",fq:""}),window.scrollTo(0,0),S()},confirmOne:t=>{let e=G(d.transactions,t.dataset.id);if(!e||!ke(e))return;e.status="ok",e.updatedAt=M(),Kt(d,e);let a=Xt(d);p.keepScroll=!0,z(),a&&y(`Ho proposto la stessa categoria per ${a} moviment${a===1?"o simile":"i simili"}`)},confirmAll:()=>{let t=jt().filter(ke);t.forEach(e=>{e.status="ok",e.updatedAt=M(),Kt(d,e)}),Xt(d),z(),y(`${t.length} movimenti confermati`)},inType:t=>{let e=G(d.transactions,t.dataset.id);if(!e)return;let a=e.importAccountId||e.accountId,o=e.importDir||(e.type==="entrata"?"in":"out");t.dataset.v==="giroconto"?(e.type="giroconto",e.categoryId=null,o==="in"?(e.toAccountId=a,e.accountId=null):(e.accountId=a,e.toAccountId=null)):(e.type=t.dataset.v,e.accountId=a,e.toAccountId=null,e.categoryId=null),e.importAccountId=a,e.importDir=o,e.updatedAt=M(),p.keepScroll=!0,z()},racc:t=>{let e=aa(),a=t.dataset.id;if(e.has(a))e.delete(a);else{if(C(d.accounts).filter(o=>!e.has(o.id)).length<=1)return y("Lascia almeno un conto selezionato");e.add(a)}localStorage.setItem("10p-rexcl",JSON.stringify([...e])),p.keepScroll=!0,S()},raccAll:()=>{p.rexcl=new Set,localStorage.setItem("10p-rexcl","[]"),p.keepScroll=!0,S()},rtab:t=>{p.rtab=t.dataset.v,S()},export:async()=>{try{y("Preparo il file Excel\u2026");let t=ot(d).some(o=>Z(d,p.year+1,o.id)),{buffer:e,fileName:a}=await Na(d,p.year,zt());t||setTimeout(()=>y(`Il preventivo ${p.year+1} \xE8 vuoto: puoi compilarlo scegliendo il ${p.year+1} \u2192 Preventivo.`),1200),ja(new Blob([e],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}),a)}catch(t){y("Esportazione non riuscita: "+t.message)}},print:()=>window.print(),copyBudget:t=>{let e=Number(t.dataset.y),a=St(d,e-1);if(!Object.values(a.totals).some(Boolean))return y(`Nessun dato per il ${e-1}`);for(let o of ot(d))me(d,e,o.id,Math.round(a.totals[o.id]||0));z(),y("Preventivo copiato dal consuntivo")},togglePause:t=>{let e=G(d.recurrings,t.dataset.id);e.paused?he(e):ve(e),$t(d),p.keepScroll=!0,z(),y(e.paused?`${e.name}: in pausa`:`${e.name}: riattivato dalla prossima scadenza`)},editRec:t=>Fa(t.dataset.id?G(d.recurrings,t.dataset.id):null),doImport:()=>{let t=D?.prep;if(!t)return;let e=Pe(d,t,{format:D.parsed.format,fileName:D.fileName});D=null,p.view="inbox",z(),y(`${e.created} movimenti da confermare${e.linked?`, ${e.linked} abbinati a movimenti gi\xE0 presenti`:""}`)},doImportApp:()=>{let t=D;if(!t?.prep)return;if(Object.values(t.map.accounts).some(o=>!o))return y("Scegli il conto per ogni conto della vecchia app");let e=We(d,t.parsed,t.prep,t.map,{confirmed:t.confirmed!==!1,fileName:t.fileName});D=null;let a=jt().length;p.view=a?"inbox":"movimenti",z(),y(`${e.created} movimenti importati con la loro categoria`)},undoImport:t=>{let e=Ka().find(o=>o.key===t.dataset.k);if(!e||!confirm(`Eliminare i ${e.n} movimenti arrivati da \xAB${e.file}\xBB?`))return;let a=C(d.transactions).filter(o=>o.source?.kind==="import"&&(o.source.file||"file senza nome")+"|"+(o.source.format||"")===e.key);a.forEach(o=>{o.deleted=!0,o.updatedAt=M()}),p.keepScroll=!0,z(),y(`${a.length} movimenti eliminati`,()=>{a.forEach(o=>{o.deleted=!1,o.updatedAt=M()}),z()})},openAcc:t=>an(t.dataset.id?G(d.accounts,t.dataset.id):null),editCat:t=>on(t.dataset.id?d.categories.find(e=>e.id===t.dataset.id):null),syncNow:()=>{if(!ft()){p.view="drive",S();return}kt(!0)},driveOff:async()=>{await Aa(),localStorage.removeItem("10p-drive-ok"),p.sync="off",S(),y("Google Drive scollegato da questo dispositivo")},listBackups:async()=>{let t=document.getElementById("bk");try{V()||await Ve(ft());let e=await za();t.innerHTML=e.length?`<div class="list" style="margin-top:10px">${e.map(a=>`<div class="item" style="cursor:default"><span class="tx"><div class="t">${g(a.name.replace("backup-","").replace(".json",""))}</div></span><button class="btn sec small" data-a="restoreBk" data-id="${a.id}">Ripristina</button></div>`).join("")}</div>`:'<p class="small muted">Ancora nessuna copia.</p>'}catch(e){t.innerHTML=`<p class="small out">${g(e.message)}</p>`}},restoreBk:async t=>{if(confirm("Ripristinare questa copia? I dati attuali verranno sostituiti (su tutti i dispositivi collegati)."))try{let e=await Da(t.dataset.id);Za(e),y("Copia ripristinata")}catch(e){y(e.message)}},exportJson:()=>ja(new Blob([JSON.stringify(d,null,1)],{type:"application/json"}),`10percento-copia-${U()}.json`),onbDrive:async()=>{if(d=Nt(),d.categories=Tt(),await kt(!0),p.sync!=="ok"){d=null,S(),p.sync==="need"&&y("Accesso a Google non completato: riprova.");return}C(d.prefs).length?(p.view="home",ee(),S(),y("Dati recuperati da Google Drive")):(d=null,S(),y("Su Google Drive non ho trovato dati di 10% per questo account."))},hideInstall:()=>{localStorage.setItem("10p-hide-install","1"),S()},clearClientId:()=>{localStorage.removeItem("10p-client-id"),S()}};function Za(t){if(!t||!t.version||!Array.isArray(t.transactions))throw new Error("File non valido");let e=M(),a=Nt();for(let o of Mt){let n=(t[o]||[]).map(r=>({...r,updatedAt:e})),i=new Set(n.map(r=>r.id)),c=(d?.[o]||[]).filter(r=>!i.has(r.id)).map(r=>({...r,deleted:!0,updatedAt:e}));a[o]=n.concat(c)}d=a,ee(),S()}function ja(t,e){let a=document.createElement("a");a.href=URL.createObjectURL(t),a.download=e,document.body.appendChild(a),a.click(),setTimeout(()=>{URL.revokeObjectURL(a.href),a.remove()},1500)}document.addEventListener("click",t=>{let e=t.target.closest("[data-a]");if(!e||e.tagName==="SELECT"||e.tagName==="INPUT"||e.tagName==="TEXTAREA")return;let a=nn[e.dataset.a];a&&(t.preventDefault(),a(e))});document.addEventListener("change",async t=>{let e=t.target;if(e.dataset.a==="inCat"){let o=G(d.transactions,e.dataset.id);o.categoryId=e.value||null,o.updatedAt=M(),p.keepScroll=!0,z();return}if(e.dataset.a==="inGiroAcc"){let o=G(d.transactions,e.dataset.id);o.importDir==="in"?o.accountId=e.value||null:o.toAccountId=e.value||null,o.updatedAt=M(),p.keepScroll=!0,z();return}if(e.dataset.a==="mapCat"){D.map.cats[e.dataset.k]=e.value||null;return}if(e.dataset.a==="mapAcc"){D.map.accounts[e.dataset.k]=e.value||null;return}if(e.dataset.on==="appConfirmed"){D.confirmed=e.checked;return}if(e.dataset.a==="budget"){me(d,p.year,e.dataset.id,ct(e.value)||0),p.keepScroll=!0,z();return}if(e.dataset.a==="notaNum"||e.dataset.a==="notaTxt"){let o=xt(d,p.year),n={...o,f:{...o.f||{}}};n.f[e.dataset.k]=e.dataset.a==="notaNum"?e.value.trim()===""?"":J(ct(e.value)||0):e.value,tt(d,"notes",n),p.keepScroll=!0,z();return}let a=e.dataset.on;if(a){if(a==="facc"&&(p.facc=e.value,S()),a==="fcat"&&(p.fcat=e.value,S()),a==="year"&&(p.year=Number(e.value),S()),a==="importAcc"&&(D.accountId=e.value,S()),a==="clientId"&&e.value.trim()&&(localStorage.setItem("10p-client-id",e.value.trim()),S()),a==="importFile"){let o=e.files[0];if(!o)return;D={fileName:o.name};try{let n=await Re(o);if(!n||!n.rows.length)throw new Error("Non ho trovato movimenti in questo file. Se \xE8 di una banca diversa, mandalo a chi ti ha dato l'app.");D.parsed=n;let i=lt(),c=n.format==="amex"?i.find(r=>r.kind==="carta"&&/amex|american/i.test(r.name))||i.find(r=>r.kind==="carta"):n.format==="bpm"?i.find(r=>r.kind==="banca"&&/bpm|banco/i.test(r.name))||i.find(r=>r.kind==="banca"):i.find(r=>r.kind==="banca");D.accountId=(c||i[0]).id}catch(n){D.error=n.message}S()}if(a==="importJson"){let o=e.files[0];if(!o)return;try{let n=JSON.parse(await o.text());if(d&&C(d.prefs).length&&!confirm("Sostituire tutti i dati attuali con quelli del file?"))return;Za(n),y("Dati ripristinati")}catch(n){y("File non valido: "+n.message)}}}});document.addEventListener("input",t=>{t.target.dataset.on==="fq"&&(p.fq=t.target.value,clearTimeout(p._qt),p._qt=setTimeout(()=>{let e=t.target.selectionStart;p.keepScroll=!0,S();let a=document.querySelector("[data-on=fq]");a&&(a.focus(),a.setSelectionRange(e,e))},250))});document.addEventListener("submit",t=>{let e=t.target.closest("form[data-form]");if(!e)return;t.preventDefault();let a=new FormData(e);if(e.dataset.form==="onboarding"){let o=[];for(let n=0;n<10;n++)a.has("n"+n)&&a.get("use"+n)&&o.push({name:a.get("n"+n),kind:a.get("k"+n),opening:ct(a.get("op"+n))||0});o.length||o.push({name:"Contanti",kind:"cassa",opening:0}),d=Te({name:String(a.get("name")).trim(),startYear:Number(a.get("startYear"))||2027,accounts:o}),p.view="home",z()}if(e.dataset.form==="profilo"){let o={...at(),name:String(a.get("name")).trim(),startYear:Number(a.get("startYear"))||at().startYear};tt(d,"prefs",o),p.view="altro",z(),y("Salvato")}});document.addEventListener("visibilitychange",()=>{document.visibilityState==="visible"&&d&&($t(d)&&z(),V()&&kt(!1))});(async function(){try{d=await ko("state")}catch{d=null}if(d){for(let e of Mt)Array.isArray(d[e])||(d[e]=[]);ue(d)&&ee(),$t(d)&&ee()}if(navigator.storage?.persist&&navigator.storage.persist().catch(()=>{}),p.sync=ft()?V()?"ok":localStorage.getItem("10p-drive-ok")?"need":"off":"off",S(),V()&&kt(!1),setInterval(()=>{document.visibilityState==="visible"&&V()&&navigator.onLine!==!1&&kt(!1)},300*1e3),window.addEventListener("online",()=>{V()&&kt(!1)}),"serviceWorker"in navigator&&location.protocol!=="file:"){let e=!!navigator.serviceWorker.controller;navigator.serviceWorker.register("sw.js").then(a=>a.update().catch(()=>{})).catch(()=>{}),navigator.serviceWorker.addEventListener("controllerchange",()=>{e&&y("\xC8 disponibile una nuova versione di 10%.",()=>location.reload(),"Aggiorna",15e3)})}})();window.__10p={get state(){return d},M:$e,I:Je};

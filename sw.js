@@ -1,10 +1,10 @@
 // 10% — funzionamento senza rete
-// Strategia: l'app si apre sempre dalla copia salvata sul dispositivo (subito, anche offline);
-// se c'è connessione, in sottofondo scarica la versione più recente per l'apertura successiva.
-const VERSION = '10p-v1.7.1';
+// Strategia: l'app si apre sempre dalla copia salvata sul dispositivo (subito, anche offline).
+// Gli aggiornamenti: il browser controlla solo questo file; quando cambia VERSION scarica tutti i file nuovi.
+const VERSION = '10p-v1.9.0';
 const SHELL = [
   './', 'index.html', 'style.css', 'config.js', 'manifest.webmanifest',
-  'js/app.js', 'js/model.js', 'js/importers.js', 'js/excel.js', 'js/drive.js',
+  'js/app.js',
   'vendor/exceljs.min.js', 'privacy.html',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png',
 ];
@@ -47,16 +47,15 @@ async function fromNetwork(req, cache) {
 self.addEventListener('fetch', e => {
   const req = e.request;
   const url = new URL(req.url);
-  if (req.method !== 'GET' || url.origin !== location.origin) return; // Google e Drive passano sempre dalla rete
+  if (req.method !== 'GET' || url.origin !== location.origin) return; // Google, Drive e il servizio di accesso passano sempre dalla rete
   e.respondWith((async () => {
     const cache = await caches.open(VERSION);
     // aprire l'app = mostrare la pagina principale salvata
     const key = req.mode === 'navigate' && !url.pathname.endsWith('privacy.html') ? 'index.html' : req;
     const cached = await cache.match(key, { ignoreSearch: true });
-    const update = fromNetwork(req.mode === 'navigate' ? new Request(key === 'index.html' ? 'index.html' : req.url) : req, cache).catch(() => null);
-    if (cached) { e.waitUntil(update); return cached; }
-    const res = await update;
-    return res || new Response('Non disponibile senza connessione', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    if (cached) return cached; // nessun controllo file per file: le novità arrivano con una nuova versione di questo file
+    try { return await fromNetwork(req, cache); }
+    catch { return new Response('Non disponibile senza connessione', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }); }
   })());
 });
 
